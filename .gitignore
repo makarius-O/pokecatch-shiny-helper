@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+*.log
+*.zip
+*.sqlite*
+*.db
+*.leveldb/
+.DS_Store
+Thumbs.db

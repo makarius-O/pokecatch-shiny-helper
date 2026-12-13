@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "寻闪助手",
+  "version": "1.0.9",
+  "description": "实时闪光预测、捕捉率与地区重进方案，优先显示捕捉判定通过的稀有目标。手动启用后，通过游戏页面按钮到点重进。",
+  "minimum_chrome_version": "120",
+  "permissions": ["debugger"],
+  "background": {"service_worker": "background.mjs", "type": "module"},
+  "action": {"default_title": "展开或收起寻闪助手"},
+  "content_scripts": [
+    {"matches":["https://pokecatch-online.app/*","https://pokecatch-online.pages.dev/*","https://pokecatch-online.netlify.app/*"],"js":["source-support.js","route-shared.js","ui-navigation.js","main-bridge.js"],"world":"MAIN","run_at":"document_start","all_frames":false},
+    {"matches":["https://pokecatch-online.app/*","https://pokecatch-online.pages.dev/*","https://pokecatch-online.netlify.app/*"],"js":["content.js","panel.js"],"run_at":"document_start","all_frames":false}
+  ],
+  "web_accessible_resources": [{"resources":["panel.css"],"matches":["https://pokecatch-online.app/*","https://pokecatch-online.pages.dev/*","https://pokecatch-online.netlify.app/*"]}],
+  "content_security_policy": {"extension_pages":"default-src 'self'; script-src 'self'; object-src 'none'; connect-src 'none'"}
+}
