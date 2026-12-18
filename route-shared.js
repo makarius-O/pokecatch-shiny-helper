@@ -29,7 +29,11 @@
       trainer: [save.trainer && save.trainer.id, save.trainer && save.trainer.since],
       dex: Object.keys(save.dex || {}).filter(function (id) { return !!save.dex[id]; }).map(Number).sort(function (a, b) { return a - b; }),
       buffs: buffs, link: save.link == null ? null : { from: save.link.from, to: save.link.to, side: save.link.side },
-      flags: save.flags == null ? null : save.flags, quests: save.quests == null ? null : save.quests
+      flags: save.flags == null ? null : save.flags, quests: save.quests == null ? null : save.quests,
+      weatherProgress: {
+        unlocked: save.adv && save.adv.unlocked != null ? save.adv.unlocked : null,
+        badges: save.adv && Array.isArray(save.adv.badges) ? save.adv.badges.slice().sort() : []
+      }
     }));
   }
   return { effectiveWildN: effectiveWildN, guard: guard };

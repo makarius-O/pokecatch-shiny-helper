@@ -17,7 +17,7 @@
     function modalOpen() { return !!doc.querySelector('#modal-root.open'); }
     function waitFor(predicate, signal, check, timeout, timeoutMessage) {
       return new Promise(function (resolve, reject) {
-        var timer, observer, finished = false, start = clock();
+        var timer, observer, finished = false, elapsed = 0, lastInspect = clock(), paused = false;
         function end(error, value) {
           if (finished) return; finished = true;
           if (timer) clear(timer); if (observer) observer.disconnect();
@@ -31,11 +31,17 @@
           try {
             if (signal && signal.aborted) throw aborted();
             check(false);
+            var at = clock();
+            if (!paused) elapsed += Math.max(0, at - lastInspect);
+            lastInspect = at; paused = false;
             if (modalOpen()) throw new Error('游戏出现弹窗，请手动处理后重选方案');
             var value = predicate();
             if (value) return end(null, value);
-            if (timeout && clock() - start >= timeout) throw new Error(timeoutMessage || '未找到目标章节按钮，请打开游戏地图后重选方案');
-          } catch (error) { end(error); }
+            if (timeout && elapsed >= timeout) throw new Error(timeoutMessage || '未找到目标章节按钮，请打开游戏地图后重选方案');
+          } catch (error) {
+            if (error.code === 'PCLP_WAIT') { lastInspect = clock(); paused = true; return; }
+            end(error);
+          }
         }
         if (signal) signal.addEventListener('abort', cancel, { once: true });
         waiters.add(inspect);

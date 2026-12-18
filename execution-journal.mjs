@@ -1,12 +1,20 @@
 /** Bounded execution summaries in the extension's own IndexedDB. No save data. */
-const KINDS = new Set(['armed', 'accepted', 'prepared', 'dispatching', 'completed', 'failed', 'missed', 'cancelled', 'rejected', 'interrupted', 'bg-enabled', 'bg-disabled', 'bg-error', 'rechecking', 'revalidated']);
-const TEXT = ['message', 'targetName', 'chapterLabel', 'step', 'sourceId', 'requestId', 'id', 'stage'];
-const NUMBERS = ['targetId', 'chapter', 'n', 'entryFrom', 'entryUntil', 'wildN'];
+const KINDS = new Set(['armed', 'accepted', 'prepared', 'dispatching', 'completed', 'failed', 'missed', 'cancelled', 'rejected', 'interrupted', 'bg-enabled', 'bg-disabled', 'bg-error', 'rechecking', 'revalidated', 'link-waiting', 'link-restored']);
+const TEXT = ['message', 'targetName', 'chapterLabel', 'step', 'sourceId', 'requestId', 'id', 'stage', 'errorCode', 'errorStage', 'browserError'];
+const NUMBERS = ['targetId', 'chapter', 'n', 'entryFrom', 'entryUntil', 'wildN', 'counterAgeMs', 'receivedAgeMs'];
+const browserDiagnostic = value => value.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '')
+  .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi, '[网址]')
+  .replace(/\b(?:blob|data|about):[^\s<>"']+/gi, '[网址]')
+  .replace(/(?:\b[a-z]:[\\/]|\\\\)[^<>"'|]*/gi, '[本地路径]')
+  .replace(/(^|[\s"'(=\[{])\/(?!\/)[^<>"'|]*/g, '$1[本地路径]')
+  .replace(/\.{1,2}[\\/][^<>"'|]*/g, '[本地路径]')
+  .replace(/\s+/g, ' ').trim().slice(0, 240);
 export function executionSummary(value) {
   if (!value || !KINDS.has(value.kind) || !Number.isFinite(value.at)) return null;
   const out = { at: value.at, kind: value.kind };
-  for (const key of TEXT) if (typeof value[key] === 'string') out[key] = value[key].slice(0, key === 'message' ? 300 : 160);
+  for (const key of TEXT) if (typeof value[key] === 'string') out[key] = key === 'browserError' ? browserDiagnostic(value[key]) : value[key].slice(0, key === 'message' ? 300 : 160);
   for (const key of NUMBERS) if (Number.isSafeInteger(value[key]) && value[key] >= 0) out[key] = value[key];
+  for (const key of ['ready', 'pageVisible', 'portConnected']) if (typeof value[key] === 'boolean') out[key] = value[key];
   return out;
 }
 export function boundedHistory(values, limit = 50) {
@@ -75,6 +83,10 @@ export function createExecutionJournal({ indexedDB = globalThis.indexedDB, name 
     async load() { return boundedHistory(await readStored('history')); },
     save(values) { return writeStored('history', boundedHistory(values)); },
     async loadPosition() { return panelPosition(await readStored('panel-position')); },
-    savePosition(value) { return writeStored('panel-position', panelPosition(value)); }
+    savePosition(value) { return writeStored('panel-position', panelPosition(value)); },
+    async loadVerifiedBuilds() { const value = await readStored('verified-builds'); return Array.isArray(value) ? value.slice(-32) : []; },
+    saveVerifiedBuilds(values) { return writeStored('verified-builds', Array.isArray(values) ? values.slice(-32) : []); },
+    loadUpdateCache() { return readStored('plugin-update'); },
+    saveUpdateCache(value) { return writeStored('plugin-update', value); }
   };
 }

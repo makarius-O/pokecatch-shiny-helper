@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>寻闪助手 · 一键更新</title>
+  <link rel="stylesheet" href="updater.css">
+</head>
+<body>
+  <main>
+    <header><div class="brand">✦</div><div><h1>寻闪助手 · 一键更新</h1><p>选好插件目录，以后直接更新。</p></div></header>
+    <section class="card version-card" aria-labelledby="version-heading">
+      <div class="card-heading"><h2 id="version-heading">版本信息</h2><button id="check-update" type="button">检查更新</button></div>
+      <div class="versions"><span>当前 <strong id="current-version">—</strong></span><span class="version-arrow">→</span><span>最新 <strong id="latest-version">—</strong></span></div>
+      <p id="version-status" class="muted" role="status">正在读取更新信息…</p>
+      <p id="release-status" class="notice" hidden>当前仓库尚未发布一键更新清单，请通过发布页手动更新。</p>
+      <div class="release-meta"><span id="checked-at"></span><a id="release-link" target="_blank" rel="noopener noreferrer" hidden>查看发布页</a></div>
+      <details id="release-notes" hidden><summary>更新说明</summary><div id="notes"></div></details>
+    </section>
+    <section class="card" id="desktop-install" aria-labelledby="install-heading">
+      <div class="card-heading"><h2 id="install-heading">安装到插件目录</h2><span class="step-label">电脑端</span></div>
+      <p class="muted">选择 Chrome 当前加载的“寻闪助手”文件夹，里面应有 <code>manifest.json</code>。选过一次就会记住。</p>
+      <div class="folder-row"><button id="pick-folder" type="button">选择插件文件夹…</button><span id="folder-name" class="muted">尚未选择</span></div>
+      <p class="install-effect">安装会停止当前目标和后台模式，并刷新游戏页。</p>
+      <div class="button-row"><button id="install-update" class="primary" type="button" disabled>一键安装更新</button><span class="muted small">自动选择镜像，校验后覆盖安装</span></div>
+    </section>
+    <section class="card" id="manual-card">
+      <details id="manual-install"><summary>手动安装</summary><p id="unsupported-note" class="muted" hidden>此浏览器不支持直接写入文件夹，请下载 ZIP 后在扩展管理中手动安装。</p><p class="muted">自动选择镜像下载，完成后到浏览器的扩展管理导入 ZIP，或解压后加载插件文件夹。</p><div class="button-row"><button id="download-zip" type="button" disabled>下载新版 ZIP</button><button id="open-extensions" type="button">打开扩展管理</button></div></details>
+    </section>
+    <section class="card progress-card" aria-labelledby="progress-heading">
+      <h2 id="progress-heading">更新进度</h2><progress id="progress" max="100" value="0"></progress><p id="progress-label" class="muted" role="status">等待开始</p><p id="message" class="message" role="status" hidden></p><ol id="log" aria-label="更新记录"></ol>
+    </section>
+    <footer>文件校验完成后才开始安装，<code>manifest.json</code> 最后写入。</footer>
+  </main>
+  <script src="update-mirrors.js"></script>
+  <script type="module" src="updater.mjs"></script>
+</body>
+</html>

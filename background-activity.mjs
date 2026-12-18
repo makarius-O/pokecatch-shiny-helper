@@ -5,6 +5,37 @@ const OFF = '后台保持活跃未开启';
 function isGameUrl(value) {
   try { return ORIGINS.has(new URL(value).origin); } catch { return false; }
 }
+function safeBrowserError(value) {
+  return String(value || 'Chrome 未返回错误详情')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi, '[网址已隐藏]')
+    .replace(/\b(?:blob|data|about):[^\s<>"']+/gi, '[网址已隐藏]')
+    .replace(/(?:\b[a-z]:[\\/]|\\\\)[^<>"'|]*/gi, '[本地路径已隐藏]')
+    .replace(/(^|[\s"'(=\[{])\/(?!\/)[^<>"'|]*/g, '$1[本地路径已隐藏]')
+    .replace(/\.{1,2}[\\/][^<>"'|]*/g, '[本地路径已隐藏]')
+    .replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+function attachFailure(error) {
+  const raw = String(error?.message || error || 'Chrome 未返回错误详情');
+  let errorCode = 'DEBUGGER_ATTACH_FAILED', message = '无法连接游戏页，请稍后重试；仍失败时导出执行日志';
+  if (/\balready\s+attached\b/i.test(raw) && !/\bnot\s+already\s+attached\b/i.test(raw)) {
+    errorCode = 'DEBUGGER_BUSY';
+    message = '游戏页已有调试连接；请关闭该页开发者工具或其他调试连接后重试';
+  } else if (/\bno\s+(?:tab|target|page)\b|\b(?:tab|target|page)\b[^\r\n]*(?:\bclosed\b|\bnot found\b|\bdoes not exist\b)|invalid tab\s*(?:id)?/i.test(raw)) {
+    errorCode = 'DEBUGGER_TARGET_GONE';
+    message = '游戏页已关闭或正在刷新，请等待页面恢复后重试';
+  } else if (/cannot\s+access[\s\S]*chrome-extension:\/\/[\s\S]*different\s+extension/i.test(raw)) {
+    errorCode = 'DEBUGGER_EXTENSION_FRAME';
+    message = '游戏页嵌有其他扩展页面，Chrome 限制后台连接；请刷新游戏，并从浏览器工具栏使用其他插件，避免打开游戏内浮窗';
+  } else if (/policy|permission|not permitted|not allowed|access denied|cannot\s+access|restricted|cannot be scripted/i.test(raw)) {
+    errorCode = 'DEBUGGER_PERMISSION';
+    message = 'Chrome 不允许连接该游戏页，请检查扩展权限或浏览器策略';
+  } else if (/protocol[^\r\n]*(?:version|support)|version[^\r\n]*(?:protocol|not supported)/i.test(raw)) {
+    errorCode = 'DEBUGGER_PROTOCOL';
+    message = '浏览器调试协议不兼容，请更新 Chrome 后重试';
+  }
+  return Object.assign(new Error(message), { errorCode, errorStage: 'attach', browserError: safeBrowserError(raw) });
+}
 
 export function createBackgroundActivity(chrome, { onChange = () => {}, clock = Date.now } = {}) {
   const entries = new Map();
@@ -18,8 +49,10 @@ export function createBackgroundActivity(chrome, { onChange = () => {}, clock = 
     return entries.get(tabId);
   }
   const view = tabId => ({ ...(entries.get(tabId)?.state || initial()) });
-  function publish(entry, status, message, enabled = false) {
+  function publish(entry, status, message, enabled = false, diagnostic = null) {
     entry.state = { enabled, status, message, at: clock() };
+    if (status === 'error' && diagnostic) for (const key of ['errorCode', 'errorStage', 'browserError'])
+      if (typeof diagnostic[key] === 'string') entry.state[key] = diagnostic[key];
     try { onChange(entry.tabId, view(entry.tabId)); } catch { /* UI observers cannot interrupt cleanup. */ }
   }
   async function actualTab(tabId) {
@@ -73,7 +106,7 @@ export function createBackgroundActivity(chrome, { onChange = () => {}, clock = 
       if (version !== entry.version) return;
       entry.attaching = true; entry.lostWhileAttaching = false;
       try { await chrome.debugger.attach({ tabId: entry.tabId }, '1.3'); }
-      catch { throw new Error('无法连接游戏页；请关闭该页开发者工具或其他调试连接，再重新开启后台模式'); }
+      catch (error) { throw attachFailure(error); }
       finally { entry.attaching = false; }
       if (!entry.lostWhileAttaching) entry.owned = true;
       if (version !== entry.version) { await cleanup(entry); return; }
@@ -95,7 +128,7 @@ export function createBackgroundActivity(chrome, { onChange = () => {}, clock = 
       await cleanup(entry);
       if (version === entry.version) {
         entry.want = false;
-        publish(entry, 'error', String(error?.message || error).slice(0, 240));
+        publish(entry, 'error', String(error?.message || error).slice(0, 240), false, error);
       }
     }
   }
@@ -120,7 +153,8 @@ export function createBackgroundActivity(chrome, { onChange = () => {}, clock = 
     entry.owned = false;
     if (entry.expectedDetach) return;
     entry.lostWhileAttaching = true; entry.want = false; ++entry.version;
-    publish(entry, 'error', reason === 'target_closed' ? '游戏页面已关闭，后台保持活跃已停止' : '后台保持活跃连接已断开，请重新开启；未自动重连');
+    publish(entry, 'error', reason === 'target_closed' ? '游戏页面已关闭，后台保持活跃已停止' : '后台保持活跃连接已断开，请重新开启；未自动重连', false,
+      { errorCode: 'DEBUGGER_DETACHED', errorStage: 'detach', browserError: safeBrowserError(reason) });
     entry.queue = entry.queue.catch(() => {}).then(async () => {
       const warning = await restoreDiscardable(entry);
       if (warning && !entry.want) publish(entry, 'error', entry.state.message + '；' + warning);
@@ -128,7 +162,8 @@ export function createBackgroundActivity(chrome, { onChange = () => {}, clock = 
   }
   function updated(tabId, changes) {
     const entry = entries.get(tabId);
-    if (entry && (entry.want || entry.owned || entry.attaching) && (changes?.url || changes?.status === 'loading'))
+    if (entry && (entry.want || entry.owned || entry.attaching) &&
+        (changes?.status === 'loading' || changes?.url && !isGameUrl(changes.url)))
       void release(tabId, '页面已刷新或跳转，后台模式已关闭；请重新开启');
   }
   function removed(tabId) {

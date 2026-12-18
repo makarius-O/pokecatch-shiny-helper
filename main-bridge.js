@@ -3,9 +3,11 @@
   'use strict';
   var CHANNEL = 'pclab-shiny-standalone-v1';
   var shared = globalThis.PCLabRouteShared, ui = globalThis.PCLabUINavigation;
-  var runtime = null, plan = null, navigation = null, verifying = null;
+  var runtime = null, plan = null, navigation = null, verifying = null, suspendedPlan = null;
   var clientId = crypto.randomUUID(), seen = new Set(), lastContact = 0;
-  var lastSnapshot = 0, lastSnapshotKey = '', sourceCheckedAt = 0, observedSource = null;
+  var hostConnectionLive = false;
+  var lastSnapshot = 0, lastSnapshotKey = '', sourceCheckedAt = 0, observedSource = null, observedSourceUrl = null;
+  var sourceGrant = null, lastSourceNotice = '', lastSourceNoticeAt = 0;
   var guardCache = { save: null, at: 0, value: null }, snapshotOwner = null;
   var lastCounterAt = 0, lastCounterKey = '', pollTimer = null, pollDue = null;
   var backgroundEnabled = false, lastActivityPulse = 0;
@@ -24,11 +26,12 @@
         var url = new URL(value, location.href || location.origin + '/');
         if (gameOrigins.indexOf(url.origin) < 0 || sameOrigin && url.origin !== location.origin) return null;
         var match = /^\/bundle\/(app\.[a-f0-9]+\.js)$/i.exec(url.pathname);
-        return match ? match[1] : null;
+        return match ? { id: match[1], url: url.href } : null;
       } catch (error) { return null; }
     }
     function uniqueNames(urls, sameOrigin) {
-      return Array.from(new Set(urls.map(function (url) { return bundleName(url, sameOrigin); }).filter(Boolean)));
+      var hits = urls.map(function (url) { return bundleName(url, sameOrigin); }).filter(Boolean);
+      return Array.from(new Map(hits.map(function (hit) { return [hit.id + '|' + hit.url, hit]; })).values());
     }
     // An actual app script takes precedence over fetch/prefetch history. Never
     // choose a known older build merely because it also appears in that history.
@@ -37,7 +40,8 @@
     // Supported mirror pages can load their app from another explicit game origin.
     if (!scripts.length) scripts = uniqueNames(urls, false);
     if (scripts.length) {
-      observedSource = scripts.length === 1 ? scripts[0] : null;
+      observedSource = scripts.length === 1 ? scripts[0].id : null;
+      observedSourceUrl = scripts.length === 1 ? scripts[0].url : null;
       return observedSource;
     }
     // Blob bootstraps have no app script.src. Only one unambiguous /bundle/app
@@ -45,15 +49,19 @@
     var resources = [];
     try { resources = performance.getEntriesByType('resource').map(function (entry) { return entry.name; }); } catch (error) {}
     var names = uniqueNames(resources, false);
-    observedSource = names.length === 1 ? names[0] : null;
+    observedSource = names.length === 1 ? names[0].id : null;
+    observedSourceUrl = names.length === 1 ? names[0].url : null;
     return observedSource;
   }
   function state() { return runtime && runtime.Game.S; }
   function trainerKey(save) { return save && save.trainer ? String(save.trainer.since == null ? '' : save.trainer.since) + ':' + String(save.trainer.id == null ? '' : save.trainer.id) : null; }
   function ready(save) {
     var support = globalThis.PCLabSourceSupport;
+    var source = sourceId(), builtIn = support && (support.isBuiltIn ? support.isBuiltIn(source) : support.supports(source));
+    var granted = sourceGrant && sourceGrant.sourceId === source && sourceGrant.sourceUrl === observedSourceUrl &&
+      sourceGrant.clientId === clientId;
     return !!(shared && ui && runtime && save && save.trainer && save.adv && Number.isSafeInteger(save.wildN) &&
-      !(runtime.TabLock && runtime.TabLock.lost) && support && typeof support.supports === 'function' && support.supports(sourceId()));
+      !(runtime.TabLock && runtime.TabLock.lost) && (builtIn || granted));
   }
   function currentGuard(save, at, force) {
     if (force || guardCache.save !== save || at - guardCache.at >= 100 || guardCache.value == null) {
@@ -62,17 +70,22 @@
     return guardCache.value;
   }
   function backgroundReady(save) {
-    return ready(save) && !document.hidden && !(runtime.CatchUp && (runtime.CatchUp.busy || runtime.CatchUp.held || runtime.CatchUp.pending)) &&
+    return ready(save) && !document.hidden && !(runtime.CatchUp && (runtime.CatchUp.busy || runtime.CatchUp.launching || runtime.CatchUp.held || runtime.CatchUp.pending)) &&
       !document.querySelector('#modal-root.open, .sleep-fx') && !document.documentElement.classList.contains('sleeping');
   }
   function counter(at) {
     var save = state(), source = sourceId(), live = ready(save);
+    var sourceNotice = JSON.stringify([source, observedSourceUrl]);
+    if (sourceNotice !== lastSourceNotice || at - lastSourceNoticeAt >= 1000) {
+      lastSourceNotice = sourceNotice; lastSourceNoticeAt = at;
+      send('source-observed', { sourceId: source, sourceUrl: observedSourceUrl, at: at });
+    }
     var wildN = save ? save.wildN : null, effective = save && shared ? shared.effectiveWildN(save) : null;
     var available = backgroundReady(save);
     var trainer = trainerKey(save), key = JSON.stringify([trainer, source, live, wildN, effective, !document.hidden, available]);
     if (key === lastCounterKey && at - lastCounterAt < 250) return;
     lastCounterKey = key; lastCounterAt = at;
-    send('counter', { trainerKey: trainer, ready: live, wildN: wildN, effectiveWildN: effective, sourceId: source, at: at,
+    send('counter', { trainerKey: trainer, ready: live, wildN: wildN, effectiveWildN: effective, sourceId: source, sourceUrl: observedSourceUrl, at: at,
       pageVisible: !document.hidden, backgroundReady: available });
   }
   function result(command, status, extras) {
@@ -90,7 +103,7 @@
   }
   function clearNotice() { if (notice) { notice.remove(); notice = null; } }
   function cancelNavigation() {
-    var active = navigation; navigation = null; plan = null;
+    var active = navigation; navigation = null; plan = null; suspendedPlan = null;
     if (active) active.controller.abort();
   }
   function fail(command, message) {
@@ -113,7 +126,7 @@
     lastSnapshot = at; lastSnapshotKey = key;
     if (text != null) snapshotOwner = owner;
     send('snapshot', { text: text, trainerKey: trainerKey(save), ready: live, wildN: save ? save.wildN : null,
-      effectiveWildN: save && shared ? shared.effectiveWildN(save) : null, sourceId: source, at: at,
+      effectiveWildN: save && shared ? shared.effectiveWildN(save) : null, sourceId: source, sourceUrl: observedSourceUrl, at: at,
       pageVisible: !document.hidden, backgroundReady: backgroundReady(save) });
   }
   function validCommand(command, save) {
@@ -146,18 +159,20 @@
     var save = state(), at = Date.now();
     if (navigation !== token || token.controller.signal.aborted) { var cancelled = new Error('已取消方案'); cancelled.name = 'AbortError'; throw cancelled; }
     if (!ready(save) || !validCommand(command, save)) throw new Error('实时连接或账号已变化，请重选方案');
-    if (runtime.CatchUp && (runtime.CatchUp.busy || runtime.CatchUp.held || runtime.CatchUp.pending))
+    if (runtime.CatchUp && (runtime.CatchUp.busy || runtime.CatchUp.launching || runtime.CatchUp.held || runtime.CatchUp.pending))
       throw new Error('游戏正在离线结算或校验时间，旧目标已停止，请结束后重新选择');
-    if (at - lastContact > 1500) throw new Error('参谋台连接中断，请重选方案');
     if (currentGuard(save, at, finalAction || !token.guardChecked) !== command.guard) throw new Error('图鉴、树果或时段已变化，请重选方案');
     token.guardChecked = true;
-    requireCurrentHour(command, token, save, at);
     var entry = shared.effectiveWildN(save), adv = save.adv;
     if (entry > command.entryUntil) throw new Error('已错过重进计数，请重选方案');
     if (finalAction && entry < command.entryFrom) throw new Error('尚未到重进计数');
     if (document.hidden || (runtime.TabLock && runtime.TabLock.lost)) throw new Error('游戏标签页未在运行，请重选方案');
     if (adv.event || adv.zone || adv.league || adv.tower || adv.pending || command.chapter > adv.unlocked) throw new Error('当前状态无法进入目标章节');
     if (adv.battle && adv.battle.enemies && adv.battle.enemies.some(function (enemy) { return enemy.shiny; })) throw new Error('正在遇到闪光，请先处理当前战斗');
+    if (!hostConnectionLive || at - lastContact > 1500 || at < lastContact) {
+      var waiting = new Error('等待实时计数恢复，暂不点击'); waiting.code = 'PCLP_WAIT'; throw waiting;
+    }
+    requireCurrentHour(command, token, save, at);
     return { save: save, entry: entry };
   }
   function start(command) {
@@ -182,10 +197,12 @@
         // This is the click's synchronous state. No game API or state is changed.
         var at = Date.now(), text = JSON.stringify(after); navigation = null; verifying = { command: command, at: at };
         result(command, 'verify', { chapter: after.adv.chapter, entryN: before.entry, wildN: after.wildN, text: text });
-        snapshot(true, text, at); counter(at);
+        counter(at); snapshot(true, text, at);
       }
     }).catch(function (error) {
-      if (navigation === token && error.code !== 'PCLP_RECHECK') fail(command, error.message || '按钮跳图失败');
+      if (navigation !== token) return;
+      if (error.code === 'PCLP_WAIT') { cancelNavigation(); suspendedPlan = command; }
+      else if (error.code !== 'PCLP_RECHECK') fail(command, error.message || '按钮跳图失败');
     });
     schedulePoll();
   }
@@ -193,20 +210,25 @@
     if (verifying && Date.now() - verifying.at > 6000) fail(verifying.command, '落点核对超时');
     if (navigation && navigation.rechecking && Date.now() - navigation.recheckAt > 6000)
       fail(navigation.command, '整点核验结果未返回，旧目标已停止，请重新选择');
+    if (suspendedPlan) {
+      var save = state();
+      if (!ready(save) || !validCommand(suspendedPlan, save)) fail(suspendedPlan, '实时连接或账号已变化，请重选方案');
+      else if (shared.effectiveWildN(save) > suspendedPlan.entryUntil) fail(suspendedPlan, '已错过重进计数，请重选方案');
+    }
     var due = navigation && plan && !navigation.rechecking && shared.effectiveWildN(state()) >= plan.entryFrom;
     if (navigation && plan && !navigation.rechecking) navigation.navigator.wake();
     // The awakened navigation resolves in the microtask queue. Let its final
     // guard and click finish before any full-save serialization can delay it.
-    if (due && navigation && !navigation.rechecking) return;
+    if (due && navigation && !navigation.rechecking && hostConnectionLive && Date.now() - lastContact <= 1500) return;
     var at = Date.now();
-    if (backgroundEnabled && at - lastContact < 1500 && backgroundReady(state()) && at - lastActivityPulse >= 30000) {
+    if (backgroundEnabled && backgroundReady(state()) && at - lastActivityPulse >= 30000) {
       // A page event refreshes the game's AFK timer; it never moves the system
       // pointer, clicks a control, or changes the game's clock or save.
       lastActivityPulse = at;
       window.dispatchEvent(new MouseEvent('mousemove', { bubbles: false, cancelable: false, view: window }));
     }
-    snapshot(false);
     counter(at);
+    snapshot(false);
   }
   function pollDelay() {
     var delay = 100;
@@ -234,20 +256,40 @@
   window.addEventListener('message', function (event) {
     if (event.source !== window || event.origin !== location.origin) return;
     var m = event.data; if (!m || m.channel !== CHANNEL) return;
-    if (m.kind === 'hello') { snapshot(true); return; }
+    if (m.kind === 'source-revoke') {
+      if (m.clientId !== clientId) return;
+      if (plan || suspendedPlan) seen.add((plan || suspendedPlan).id);
+      sourceGrant = null; cancelNavigation(); verifying = null;
+      counter(Date.now()); snapshot(true); return;
+    }
+    if (m.kind === 'source-grant') {
+      sourceCheckedAt = 0; var actualSource = sourceId(), record = m.certificate;
+      if (m.clientId !== clientId || m.sourceId !== actualSource || m.sourceUrl !== observedSourceUrl ||
+          !record || record.sourceId !== actualSource || record.sourceUrl !== observedSourceUrl ||
+          !globalThis.PCLabSourceSupport?.approve?.(record)) return;
+      sourceGrant = { clientId: clientId, sourceId: actualSource, sourceUrl: observedSourceUrl };
+      send('source-ack', { sourceId: actualSource, sourceUrl: observedSourceUrl, sourceHash: record.sourceHash, at: Date.now() });
+      counter(Date.now()); snapshot(true); return;
+    }
+    if (m.kind === 'hello') { counter(Date.now()); snapshot(true); return; }
     if (m.kind === 'command') {
       lastContact = Date.now(); var command = m.command, save = state();
+      hostConnectionLive = !!(m.connection && m.connection.status === 'live');
       backgroundEnabled = !!(m.backgroundActivity && m.backgroundActivity.enabled === true && m.backgroundActivity.status === 'on');
       if (!backgroundEnabled) lastActivityPulse = 0;
       if (m.autoRoute && m.autoRoute.status === 'offline' && plan) fail(plan, '参谋台连接中断，请重选方案');
       if (!command) {
-        if (plan) seen.add(plan.id); cancelNavigation();
+        if (m.connection && m.connection.status === 'waiting' && m.autoRoute && m.autoRoute.status === 'armed') {
+          schedulePoll(0); return;
+        }
+        if (plan || suspendedPlan) seen.add((plan || suspendedPlan).id); cancelNavigation();
         if (m.autoRoute && (m.autoRoute.status === 'idle' || m.autoRoute.status === 'cancelled')) { verifying = null; clearNotice(); }
         return;
       }
       if (!ownedCommand(command) || seen.has(command.id) || (plan && plan.id === command.id &&
         (command.revision || 0) <= (plan.revision || 0)) ||
         verifying && verifying.command.id === command.id) return;
+      if (!hostConnectionLive) return;
       if (!ready(save)) { rejectCommand(command, '游戏页尚未就绪或版本未适配，未执行跳图，请重新设置'); return; }
       if (!validCommand(command, save)) { rejectCommand(command, '目标、账号或重进计数无效，未执行跳图，请重新设置'); return; }
       if (verifying) { rejectCommand(command, '上一条跳图仍在核对，未接受新目标，请稍后重新设置'); return; }

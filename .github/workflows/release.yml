@@ -1,0 +1,20 @@
+name: Publish extension release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Publish verified ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./manifest.json').version")
+          test "$GITHUB_REF_NAME" = "v$version"
+          asset="releases/pokecatch-shiny-helper-v$version.zip"
+          sha256sum -c "$asset.sha256"
+          gh release create "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --verify-tag --latest --title "寻闪助手 v$version" --notes-file release-notes.md

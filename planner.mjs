@@ -10,6 +10,7 @@ const REGION_NAMES = { kanto: '关都', johto: '城都', hoenn: '丰缘', sinnoh
 const NO_SHINY = new Set([90225]);
 const RARITY_NAMES = { common: '普通', uncommon: '少见', rare: '稀有', legendary: '传说', unique: '唯一', mega: '至尊' };
 const RARE_KEYS = new Set(['rare', 'legendary', 'unique', 'mega']);
+const PRIORITY_EXCLUDED_SPECIES = new Set([63, 64, 65, 92, 93, 94, 129, 130]);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
 const seedOf = save => `${save?.trainer?.since ?? ''}:${save?.trainer?.id ?? ''}`;
 const nameOf = id => {
@@ -17,12 +18,33 @@ const nameOf = id => {
   return (typeof entry === 'string' ? entry : entry?.name ?? entry?.n) || SPECIES?.[id]?.name || `#${id}`;
 };
 
+/** Match the game's shiny Dex entries using historical registrations only. */
+export function historicalShinyDexIds(save, forms = [], unownIds = []) {
+  const recorded = new Set(Object.entries(save?.dex || {})
+    .filter(([, entry]) => entry?.shiny)
+    .map(([id]) => Number(id)).filter(id => Number.isSafeInteger(id) && id > 0));
+  const ids = new Set(recorded);
+  // A base Dex entry includes its non-Mega forms. A particular form does not
+  // inherit another form's record, and evolution families remain separate.
+  for (const form of forms) {
+    if (!form.mega && form.base !== form.id && recorded.has(form.id)) ids.add(form.base);
+  }
+  if (unownIds.some(id => recorded.has(id))) ids.add(201);
+  return ids;
+}
+
 /** Runs only an isolated official model. No live page, persistence or navigation. */
 export async function createShinyPlanner() {
   const model = await getWildModel();
   const sourceHash = model.sourceHash;
   const sourceId = `app.${sourceHash.slice(0, 10)}.js`;
-  const load = (save, now) => { roadmap.setRuntimeSave(save, now); model.setSave(save, now); };
+  let shinyDex = new Set();
+  const load = (save, now) => {
+    // Game.load may migrate old owned monsters into the isolated Dex. The
+    // display must reflect the input Dex, without deriving history from mons.
+    shinyDex = historicalShinyDexIds(save, model.ns.FORMS?.LIST, model.ns.UNOWN?.ids);
+    roadmap.setRuntimeSave(save, now); model.setSave(save, now);
+  };
   function rarityOf(id) {
     id = Number(id);
     if (!Number.isSafeInteger(id) || !model.G.DEX[id]) return { rarityKey: null, rarityIndex: null, rarityName: '未知', isRare: false };
@@ -50,13 +72,16 @@ export async function createShinyPlanner() {
     const classified = members.map(member => ({ id: member, ...rarityOf(member) }));
     const highest = classified.slice().sort((a, b) => (b.rarityIndex ?? -1) - (a.rarityIndex ?? -1))[0];
     const rareMembers = classified.filter(member => member.isRare).map(member => member.id);
+    const familyPriorityExcluded = [id, ...members].some(member =>
+      PRIORITY_EXCLUDED_SPECIES.has(Number(model.ns.FORMS?.baseOf?.(member) ?? member)));
     const metadata = Object.freeze({ familyIds: Object.freeze(members), familyHasRare: rareMembers.length > 0,
+      familyPriorityExcluded,
       familyRareMemberIds: Object.freeze(rareMembers), familyRarityKey: highest?.rarityKey ?? null,
       familyRarityIndex: highest?.rarityIndex ?? null, familyRarityName: highest?.rarityName ?? '未知' });
     familyCache.set(id, metadata);
     return metadata;
   }
-  const speciesMetadata = id => ({ ...rarityOf(id), ...familyMetadata(id) });
+  const speciesMetadata = id => ({ ...rarityOf(id), ...familyMetadata(id), shinyDexCaught: shinyDex.has(Number(id)) });
   function decorateCatalog(catalog) {
     return { ...catalog, targets: catalog.targets.map(target => {
       const rarity = speciesMetadata(target.id);

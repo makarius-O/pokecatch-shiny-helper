@@ -2,6 +2,10 @@ import { createAutoRouteController } from './auto-route.mjs';
 import { guard, effectiveWildN, trainerKey } from './engine/route-context.mjs';
 import { createExecutionJournal, boundedHistory, executionSummary, executionLogExport, panelPosition as validPosition } from './execution-journal.mjs';
 import { createBackgroundActivity } from './background-activity.mjs';
+import { checkCompatibilitySource, normalizeCompatibilityCertificate } from './compatibility-checker.mjs';
+import { createDesktopNotifications } from './desktop-notifications.mjs';
+import { createPluginUpdater } from './extension-updates.mjs';
+import { UPDATE_REPOSITORY } from './update-config.mjs';
 import './source-support.js';
 
 const SOURCES = globalThis.PCLabSourceSupport;
@@ -9,12 +13,203 @@ const ORIGINS = new Set(['https://pokecatch-online.app', 'https://pokecatch-onli
 const gameUrl = value => { try { return ORIGINS.has(new URL(value).origin); } catch { return false; } };
 const safePost = (port, message) => { try { port.postMessage(message); return true; } catch { return false; } };
 
-/** In-extension transport only. No HTTP, disk saves, debugger or game APIs. */
-export function installHost(chrome, plannerPromise, { clock = Date.now, interval = setInterval, clear = clearInterval, delay = setTimeout, journal = createExecutionJournal(), activityFactory = createBackgroundActivity } = {}) {
+/** Extension transport and static public-source checks; no game API calls. */
+export function installHost(chrome, plannerPromise, { clock = Date.now, interval = setInterval, clear = clearInterval, delay = setTimeout, journal = createExecutionJournal(), activityFactory = createBackgroundActivity, compatibilityChecker = checkCompatibilitySource, updaterFactory = createPluginUpdater } = {}) {
   const sessions = new Map(), panels = new Map();
+  const pluginUpdater = updaterFactory({
+    currentVersion: chrome.runtime.getManifest?.()?.version || '0.0.0', repository: UPDATE_REPOSITORY, clock,
+    loadCache: () => journal.loadUpdateCache?.(), saveCache: value => journal.saveUpdateCache?.(value),
+    onChange: pluginUpdate => { for (const port of panels.keys()) safePost(port, { type: 'UPDATE_STATE', pluginUpdate }); }
+  });
+  const checkPluginUpdates = force => {
+    void pluginUpdater.ready.then(() => pluginUpdater.check({ force })).catch(() => {});
+  };
+  let nextUpdatePoll = 0;
+  let installLock = null;
+  const updaterUrl = chrome.runtime.getURL?.('updater.html');
+  const reloadKey = 'shinyUpdateReloadV1';
+  async function openUpdater() {
+    const tabs = await chrome.tabs.query({ url: updaterUrl });
+    if (Number.isInteger(tabs?.[0]?.id)) await chrome.tabs.update(tabs[0].id, { active: true });
+    else await chrome.tabs.create({ url: updaterUrl });
+  }
+  async function flushUpdateReload() {
+    try {
+      const storage = chrome.storage?.local;
+      if (!storage) return;
+      const flag = (await storage.get(reloadKey))?.[reloadKey];
+      if (!flag) return;
+      await storage.remove(reloadKey);
+      if (!Number.isFinite(flag.at) || clock() < flag.at || clock() - flag.at > 180000 ||
+          flag.version !== chrome.runtime.getManifest?.()?.version) return;
+      const ids = new Set(Array.isArray(flag.tabs) ? flag.tabs.filter(Number.isInteger) : []);
+      const tabs = await chrome.tabs.query({ url: [...ORIGINS].map(origin => `${origin}/*`) });
+      for (const tab of tabs || []) if (Number.isInteger(tab.id) && (!ids.size || ids.has(tab.id)))
+        await chrome.tabs.reload(tab.id).catch(() => {});
+    } catch { /* A failed automatic refresh can be completed manually. */ }
+  }
+  const isUpdaterPage = sender => sender?.id === chrome.runtime.id && sender.url === updaterUrl;
+  chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
+    if (!isUpdaterPage(sender) || !['SHINY_UPDATE_STATE', 'SHINY_UPDATE_CHECK', 'SHINY_UPDATE_PREPARE', 'SHINY_UPDATE_FINISH', 'SHINY_UPDATE_ABORT'].includes(message?.type)) return false;
+    void (async () => {
+      await pluginUpdater.ready;
+      if (message.type === 'SHINY_UPDATE_STATE') return { ok: true, state: pluginUpdater.view() };
+      if (message.type === 'SHINY_UPDATE_CHECK') return { ok: true, state: await pluginUpdater.check({ force: true }) };
+      if (message.type === 'SHINY_UPDATE_PREPARE') {
+        if (installLock) throw new Error('已有安装任务进行中，请先完成或关闭原更新任务');
+        const release = pluginUpdater.view();
+        if (!release.installReady || message.version !== release.latestVersion || message.sha256 !== release.sha256)
+          throw new Error('发布清单已变化，请重新检查并下载安装包');
+        const token = globalThis.crypto?.randomUUID?.() || `${clock()}-${Math.random()}`;
+        installLock = { token, version: message.version, at: clock() };
+        try {
+          for (const session of sessions.values()) {
+            stopSourceCheck(session);
+            if (session.controller.active()) { session.controller.cancel('正在安装插件更新，目标已停止'); observeRoute(session); }
+            await activity.release(session.tabId, '正在安装插件更新，后台模式已停止');
+            publish(session, true);
+          }
+          return { ok: true, installToken: token };
+        } catch (error) { installLock = null; throw error; }
+      }
+      if (!installLock || message.installToken !== installLock.token) throw new Error('安装会话已失效，请重新开始安装');
+      if (message.type === 'SHINY_UPDATE_ABORT') { installLock = null; return { ok: true }; }
+      if (message.version !== installLock.version) throw new Error('安装版本与已验证版本不一致');
+      const installed = await fetch(`${chrome.runtime.getURL('manifest.json')}?updated=${clock()}`, { cache: 'no-store' }).then(response => response.json());
+      if (installed.name !== '寻闪助手' || installed.version !== message.version)
+        throw new Error('文件已写入，但所选文件夹不是当前加载的插件目录；请在扩展管理页加载已更新的文件夹');
+      const storage = chrome.storage?.local;
+      if (!storage?.set) throw new Error('无法保存重载状态，请手动重新加载扩展并刷新游戏');
+      const tabs = await chrome.tabs.query({ url: [...ORIGINS].map(origin => `${origin}/*`) });
+      await storage.set({ [reloadKey]: { version: message.version, at: clock(), tabs: (tabs || []).map(tab => tab.id).filter(Number.isInteger) } });
+      delay(() => chrome.runtime.reload(), 850);
+      return { ok: true };
+    })().then(sendResponse).catch(error => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  });
+  const desktopNotices = createDesktopNotifications(chrome);
   let planner = null, initError = null;
   let history = [], historyError = null, historyLoaded = false, interrupted = null;
   let panelPosition = null, panelPositionReady = false, positionGeneration = 0;
+  let verifiedBuilds = [];
+  const verifiedReady = Promise.resolve().then(() => journal.loadVerifiedBuilds?.()).then(records => {
+    verifiedBuilds = Array.isArray(records) ? records.map(row => normalizeCompatibilityCertificate(row)).filter(Boolean).slice(-32) : [];
+  }).catch(() => {});
+  const sourceBuiltIn = id => SOURCES.isBuiltIn ? SOURCES.isBuiltIn(id) : SOURCES.supports(id);
+  const certificateMatches = session => !!(session.sourceCertificate &&
+    session.sourceCertificate.sourceId === session.sourceId && session.sourceCertificate.sourceUrl === session.sourceUrl &&
+    session.sourceCertificate.clientId === session.clientId && session.sourceCertificate.port === session.port);
+  const sourceAllowed = session => sourceBuiltIn(session.sourceId) || certificateMatches(session) && session.sourceAcknowledged === true;
+  function revokeSource(session) {
+    session.sourceCertificate = null; session.sourceAcknowledged = false;
+    session.ready = false; session.payload = null; session.key = '';
+    if (session.port && session.clientId) safePost(session.port, { kind: 'source-revoke', clientId: session.clientId });
+  }
+  function stopSourceCheck(session) {
+    session.sourceGeneration = (session.sourceGeneration || 0) + 1;
+    session.sourceJob?.controller.abort(); session.sourceJob = null; revokeSource(session);
+    session.compatibility = null; session.cachedCheckKey = null;
+  }
+  function sourceObservation(session, port, message) {
+    if (typeof message.clientId !== 'string' || message.clientId.length > 160 ||
+        !/^app\.[a-f0-9]{10}\.js$/.test(message.sourceId || '')) return false;
+    if (session.retiredClients?.has(message.clientId)) return false;
+    const sourceUrl = typeof message.sourceUrl === 'string' ? message.sourceUrl : null;
+    const documentId = typeof port.sender?.documentId === 'string' ? port.sender.documentId : null;
+    const changedDocument = session.clientId && session.clientId !== message.clientId;
+    const changedSource = session.sourceId && (session.sourceId !== message.sourceId ||
+      session.sourceUrl !== sourceUrl);
+    const changedBrowserDocument = session.documentId && documentId && session.documentId !== documentId;
+    if (changedDocument || changedSource || changedBrowserDocument) {
+      if (changedDocument) { session.retiredClients ||= new Set(); session.retiredClients.add(session.clientId); }
+      ++session.backgroundGeneration;
+      void activity.release(session.tabId, '游戏页面或脚本已变化，请重新开启后台保持活跃');
+      stopSourceCheck(session); session.ready = false; session.payload = null; session.key = '';
+      session.controller.cancel('游戏页面或脚本已变化，旧方案已取消');
+      session.observedAt = 0; session.saveAt = 0; session.liveCounter = null;
+      session.linkStatus = null; session.counterReceivedAt = 0;
+    } else if (session.sourceCertificate && session.sourceCertificate.port !== port &&
+        session.sourceCertificate.clientId === message.clientId && session.sourceCertificate.sourceId === message.sourceId &&
+        session.sourceCertificate.sourceUrl === sourceUrl) {
+      // A runtime port may reconnect without replacing its browser document.
+      // Keep the proved document, and require MAIN's acknowledgement on the new port.
+      session.sourceCertificate = { ...session.sourceCertificate, port };
+      session.sourceAcknowledged = false;
+    }
+    session.port = port; session.clientId = message.clientId; session.sourceId = message.sourceId;
+    session.sourceUrl = sourceUrl; session.documentId = documentId;
+    return true;
+  }
+  function sendSourceGrant(session) {
+    const record = session.sourceCertificate;
+    if (!record || session.sourceAcknowledged || !certificateMatches(session)) return;
+    const { port, clientId, ...certificate } = record;
+    safePost(session.port, { kind: 'source-grant', clientId: session.clientId,
+      sourceId: session.sourceId, sourceUrl: session.sourceUrl, certificate });
+  }
+  async function checkSource(session, { automatic = false } = {}) {
+    if (sourceBuiltIn(session.sourceId)) return { ok: true, code: 'BUILT_IN', message: '当前构建已内置验证' };
+    if (!session.port || !session.clientId || !session.sourceId || !session.sourceUrl)
+      return { ok: false, code: 'NO_SOURCE', message: '尚未识别游戏脚本，请刷新游戏后重试' };
+    if (session.sourceJob) return session.sourceJob.promise;
+    if ([...sessions.values()].some(row => row.controller.active()))
+      return { ok: false, code: 'TASK_ACTIVE', message: '请先结束所有游戏页面的重进目标，再检测新构建' };
+    if ([...sessions.values()].some(row => { const mode = activity.view(row.tabId); return mode.enabled || ['starting', 'stopping'].includes(mode.status); }))
+      return { ok: false, code: 'BACKGROUND_ACTIVE', message: '请先关闭后台保持活跃，再检测新构建' };
+    if ([...sessions.values()].some(row => row.sourceJob))
+      return { ok: false, code: 'CHECK_BUSY', message: '另一游戏页面正在检测，请等待完成后重试' };
+    revokeSource(session);
+    const generation = (session.sourceGeneration || 0) + 1; session.sourceGeneration = generation;
+    const identity = { port: session.port, clientId: session.clientId, sourceId: session.sourceId, sourceUrl: session.sourceUrl };
+    const controller = new AbortController();
+    const current = () => sessions.get(session.tabId) === session && session.sourceGeneration === generation &&
+      session.port === identity.port && session.clientId === identity.clientId &&
+      session.sourceId === identity.sourceId && session.sourceUrl === identity.sourceUrl;
+    session.compatibility = { status: 'checking', sourceId: identity.sourceId, message: automatic ? '正在核对已记住的构建…' : '正在下载并检测游戏逻辑…' };
+    publish(session);
+    const job = { controller, promise: null }; session.sourceJob = job;
+    job.promise = (async () => {
+      try {
+        await verifiedReady;
+        if (!current()) return { ok: false, code: 'STALE_SOURCE', message: '游戏页面已变化，请重新检测' };
+        const cached = verifiedBuilds.find(row => row.sourceId === identity.sourceId && row.sourceUrl === identity.sourceUrl);
+        const result = await compatibilityChecker({ sourceId: identity.sourceId, sourceUrl: identity.sourceUrl,
+          cached, signal: controller.signal, now: clock });
+        if (!current()) return { ok: false, code: 'STALE_SOURCE', message: '游戏页面已变化，未放行旧检测结果' };
+        const certificate = normalizeCompatibilityCertificate(result.certificate);
+        if (!result.ok || !certificate || certificate.sourceId !== identity.sourceId ||
+            certificate.sourceUrl !== identity.sourceUrl || !SOURCES.approve?.(certificate)) {
+          session.compatibility = { status: 'rejected', sourceId: identity.sourceId, code: result.code,
+            message: result.message || '检测未通过，预测仍停止，请更新插件' };
+          session.ready = false; publish(session); return { ...result, ok: false };
+        }
+        session.sourceCertificate = { ...certificate, port: identity.port, clientId: identity.clientId };
+        session.compatibility = { status: 'accepted', sourceId: identity.sourceId,
+          message: '检测通过，已适配此构建；请重新选择目标' };
+        verifiedBuilds = [...verifiedBuilds.filter(row => row.sourceId !== certificate.sourceId || row.sourceUrl !== certificate.sourceUrl), certificate].slice(-32);
+        try { await journal.saveVerifiedBuilds?.(verifiedBuilds); } catch {
+          if (current()) session.compatibility.message = '本次检测通过；记录未保存，下次需重新检测';
+        }
+        if (!current()) return { ok: false, code: 'STALE_SOURCE', message: '游戏页面已变化，请重新检测' };
+        sendSourceGrant(session); publish(session);
+        return { ok: true, code: 'VERIFIED', message: session.compatibility.message };
+      } catch (error) {
+        if (current()) { session.ready = false; session.compatibility = { status: 'rejected', sourceId: identity.sourceId,
+          message: controller.signal.aborted ? '检测已取消，预测仍停止' : '检测未完成，预测仍停止，请重试' }; publish(session); }
+        return { ok: false, code: 'CHECK_FAILED', message: '检测未完成，预测仍停止，请重试' };
+      } finally { if (session.sourceJob === job) session.sourceJob = null; }
+    })();
+    return job.promise;
+  }
+  function restoreSourceCheck(session) {
+    if (sourceBuiltIn(session.sourceId) || session.sourceCertificate || session.sourceJob || !session.sourceUrl) return;
+    const key = session.clientId + '|' + session.sourceUrl;
+    if (session.cachedCheckKey === key) return; session.cachedCheckKey = key;
+    void verifiedReady.then(() => {
+      if (session.clientId + '|' + session.sourceUrl !== key || session.sourceJob || session.sourceCertificate) return;
+      if (verifiedBuilds.some(row => row.sourceId === session.sourceId && row.sourceUrl === session.sourceUrl)) void checkSource(session, { automatic: true });
+    });
+  }
   const positionReady = Promise.resolve().then(() => journal.loadPosition?.()).then(value => {
     if (!positionGeneration) panelPosition = validPosition(value);
     panelPositionReady = true;
@@ -38,17 +233,10 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       message: value.status === 'error' ? '后台活跃连接中断，重进目标已停止：' + value.message : '后台模式已关闭，旧目标已停止；请回到游戏页面后重新设置' });
     if (['on', 'off', 'error'].includes(value.status) && before !== value.status && !(value.status === 'off' && before == null)) {
       record(session, value.status === 'on' ? 'bg-enabled' : value.status === 'error' ? 'bg-error' : 'bg-disabled', value.message,
-        { id: null, targetId: null, targetName: null, n: null, entryFrom: null, entryUntil: null, chapter: session.save?.adv?.chapter, stage: value.status });
+        { id: null, targetId: null, targetName: null, n: null, entryFrom: null, entryUntil: null, chapter: session.save?.adv?.chapter, stage: value.status,
+          errorCode: value.errorCode, errorStage: value.errorStage, browserError: value.browserError });
     }
     observeRoute(session); bridge(session); publish(session, true);
-  }
-  function failBackground(session, message) {
-    if (session.backgroundFailure) return;
-    session.backgroundFailure = message;
-    const active = session.controller.active();
-    if (active) session.controller.report({ id: active.id, clientId: active.clientId, status: 'failed', message });
-    record(session, 'bg-error', message, { id: null, targetId: null, targetName: null, n: null });
-    void activity.release(session.tabId, message);
   }
   function storageFailed(error) {
     historyError = '执行记录无法保存；当前记录仅在本次连接中可用。' + String(error?.message || '').slice(0, 80);
@@ -93,48 +281,71 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
     .catch(error => { initError = String(error?.message || error); for (const session of sessions.values()) publish(session); });
 
   function sessionFor(tabId) {
-    if (!sessions.has(tabId)) sessions.set(tabId, { tabId, port: null, clientId: null, save: null, observedAt: 0, saveAt: 0, liveCounter: null,
-      ready: false, sourceId: null, payload: null, key: '', timer: null,
+    if (!sessions.has(tabId)) sessions.set(tabId, { tabId, port: null, documentId: null, clientId: null, save: null, observedAt: 0, counterReceivedAt: 0, saveAt: 0, liveCounter: null, linkStatus: null,
+      ready: false, sourceId: null, sourceUrl: null, sourceCertificate: null, sourceAcknowledged: false,
+      sourceGeneration: 0, sourceJob: null, compatibility: null, payload: null, key: '', timer: null,
       controller: createAutoRouteController({ clock }), verifications: new Map(), actionError: interrupted,
       actionTouched: false, actionResponses: new Map(), pendingActions: new Map(), routeEventKey: '',
       pageVisible: null, backgroundReady: false, backgroundFailure: null, backgroundStatus: null, backgroundGeneration: 0 });
     return sessions.get(tabId);
   }
   const fresh = session => session.ready && session.save && clock() - session.observedAt >= 0 && clock() - session.observedAt <= 1500;
+  function connectionView(session) {
+    const now = clock(), ageMs = Number.isFinite(session.observedAt) ? Math.max(0, now - session.observedAt) : null;
+    const receivedAgeMs = session.counterReceivedAt ? Math.max(0, now - session.counterReceivedAt) : null;
+    const reason = !session.port ? 'PORT_DISCONNECTED' : !session.save ? 'WAITING_SNAPSHOT' :
+      !sourceAllowed(session) ? 'SOURCE_UNVERIFIED' : !session.ready ? 'GAME_NOT_READY' :
+      now < session.observedAt ? 'CLOCK_CHANGED' : ageMs > 1500 ? 'COUNTER_DELAYED' : session.pageVisible === false ? 'PAGE_HIDDEN' : null;
+    return { status: reason ? 'waiting' : 'live', reason, ageMs, receivedAgeMs,
+      message: reason ? (activity.view(session.tabId).enabled ? '计数暂未就绪，后台保活保持开启；跳图等待恢复' : '等待实时计数恢复') : '实时计数已连接' };
+  }
+  function routeView(session, connection) {
+    const route = session.controller.view();
+    return connection.status === 'waiting' && route.status === 'armed'
+      ? { ...route, stage: 'waiting-link', message: connection.message } : route;
+  }
   const counter = session => session.liveCounter || ({ wildN: session.save?.wildN ?? null,
     effectiveWildN: session.save ? effectiveWildN(session.save) : null, observedAt: session.observedAt });
   const snapshotFresh = session => fresh(session) && clock() - session.saveAt >= 0 && clock() - session.saveAt <= 1500 &&
     session.save.wildN === counter(session).wildN;
   function state(session) {
+    const connection = connectionView(session);
     return { type: 'STATE', payload: fresh(session) ? session.payload : null,
-      counter: counter(session), autoRoute: session.controller.view(), actionError: session.actionError,
+      counter: counter(session), autoRoute: routeView(session, connection), connection, actionError: session.actionError,
       history, historyError, backgroundActivity: backgroundView(session), panelPosition, panelPositionReady,
+      pluginUpdate: pluginUpdater.view(),
+      compatibility: session.compatibility || { status: sourceBuiltIn(session.sourceId) ? 'built-in' : session.sourceId ? 'unknown' : 'waiting',
+        sourceId: session.sourceId, message: sourceBuiltIn(session.sourceId) ? '当前构建已内置验证' : session.sourceId ? '新构建尚未验证，可点击检测逻辑' : '等待识别游戏脚本' },
       status: initError || session.error ? 'error' : !planner ? 'loading' : fresh(session) ? 'live' :
-        session.sourceId && !SOURCES.supports(session.sourceId) ? 'unsupported' : 'waiting',
+        session.sourceId && !sourceAllowed(session) ? 'unsupported' : 'waiting',
       message: initError || session.error || (!planner ? '正在载入预测引擎' : fresh(session) ? '实时连接' :
-        session.sourceId && !SOURCES.supports(session.sourceId) ? '游戏脚本构建尚未验证，已停止预测（' + session.sourceId + '）' : '请刷新游戏页，等待脚本识别和实时连接') };
+        session.sourceId && !sourceAllowed(session) ? '游戏脚本构建尚未验证，已停止预测（' + session.sourceId + '）' : '请刷新游戏页，等待脚本识别和实时连接') };
   }
   function publish(session, counterOnly = false) {
     const message = state(session);
     const full = !counterOnly || session.publishedPayload !== message.payload || session.publishedStatus !== message.status;
     session.publishedPayload = message.payload; session.publishedStatus = message.status;
-    if (!full) { message.type = 'COUNTER'; delete message.payload; }
+    if (!full) { message.type = 'COUNTER'; delete message.payload; delete message.pluginUpdate; }
     for (const [port, tabId] of panels) if (tabId === session.tabId) safePost(port, message);
   }
   function bridge(session) {
-    const live = fresh(session), counts = counter(session);
-    if (activity.view(session.tabId).enabled && (!live || session.pageVisible === false))
-      failBackground(session, session.pageVisible === false ? '后台活跃未生效，游戏页面已隐藏，旧目标已停止' : '实时计数连接中断，后台活跃与旧目标已停止');
+    sendSourceGrant(session);
+    const connection = connectionView(session), live = connection.status === 'live', counts = counter(session);
+    const activeBefore = session.controller.active();
+    if (session.linkStatus && session.linkStatus !== connection.status && (activeBefore || activity.view(session.tabId).enabled)) {
+      record(session, live ? 'link-restored' : 'link-waiting', live ? '实时计数已恢复，继续核对当前重进窗口' : connection.message,
+        { errorCode: connection.reason || 'COUNTER_RECOVERED', counterAgeMs: connection.ageMs,
+          receivedAgeMs: connection.receivedAgeMs, ready: session.ready === true,
+          pageVisible: session.pageVisible, portConnected: !!session.port });
+    }
+    session.linkStatus = connection.status;
     session.controller.heartbeat({ clientId: session.clientId, trainerKey: trainerKey(session.save),
       ready: live, wildN: counts.wildN, effectiveWildN: counts.effectiveWildN });
-    if (!live) {
-      const active = session.controller.active();
-      if (active) session.controller.report({ id: active.id, clientId: active.clientId,
-        status: 'failed', message: active.status === 'dispatching' ? '游戏连接中断，跳图结果未确认；请重新设置目标' : '实时连接中断，方案已停止，请重新选择' });
-    }
     observeRoute(session);
+    desktopNotices.observe({ tabId: session.tabId, connection, route: session.controller.view(),
+      backgroundEnabled: activity.view(session.tabId).enabled === true });
     if (session.port) safePost(session.port, { kind: 'command', command: session.controller.command(session.clientId),
-      autoRoute: session.controller.view(), backgroundActivity: backgroundView(session) });
+      autoRoute: routeView(session, connection), connection, backgroundActivity: backgroundView(session) });
   }
   function planKey(save, now) {
     const adv = save.adv || {}, battle = adv.battle;
@@ -172,7 +383,7 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       if (!Number.isSafeInteger(message.revision) || message.revision !== owner.revision) return;
       try {
         if (typeof planner?.revalidate !== 'function') throw new Error('目标核验模块尚未就绪，旧方案已停止，请重新选择');
-        if (!fresh(session) || message.sourceId !== session.sourceId || !SOURCES.supports(message.sourceId))
+        if (!fresh(session) || message.sourceId !== session.sourceId || !sourceAllowed(session))
           throw new Error('整点核验时游戏连接或版本已变化，请重新选择目标');
         if (typeof message.text !== 'string' || message.text.length > 16 * 1024 * 1024 || !Number.isFinite(message.at) ||
           clock() - message.at < 0 || clock() - message.at > 1500) throw new Error('整点核验快照已过期，请重新选择目标');
@@ -249,7 +460,8 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
     if (!Number.isFinite(at) || at < session.observedAt || !Number.isSafeInteger(wildN) || wildN < 0 ||
       !Number.isSafeInteger(effective) || effective < 0 || effective > wildN || wildN - effective > 1) return false;
     session.observedAt = at; session.sourceId = message.sourceId;
-    session.ready = message.ready === true && SOURCES.supports(message.sourceId);
+    session.counterReceivedAt = clock();
+    session.ready = message.ready === true && sourceAllowed(session);
     if (typeof message.pageVisible === 'boolean') session.pageVisible = message.pageVisible;
     if (typeof message.backgroundReady === 'boolean') session.backgroundReady = message.backgroundReady;
     session.liveCounter = { wildN, effectiveWildN: effective, observedAt: at };
@@ -257,23 +469,39 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
   }
   function collect(port, message) {
     const session = sessionFor(port.sender.tab.id);
+    if (message?.type === 'hello') { safePost(port, { kind: 'hello' }); return; }
+    if (message?.type === 'source-observed') {
+      if (message.sourceId == null && message.clientId === session.clientId && session.port === port) {
+        ++session.backgroundGeneration;
+        void activity.release(session.tabId, '游戏脚本来源已变化，后台模式已关闭');
+        stopSourceCheck(session); session.sourceId = null; session.sourceUrl = null; session.ready = false;
+        session.payload = null; session.controller.cancel('游戏脚本来源不明确，旧方案已取消'); bridge(session); publish(session); return;
+      }
+      if (!sourceObservation(session, port, message)) return;
+      restoreSourceCheck(session); bridge(session); publish(session); return;
+    }
+    if (message?.type === 'source-ack') {
+      if (session.port === port && message.clientId === session.clientId && certificateMatches(session) &&
+          message.sourceId === session.sourceId && message.sourceUrl === session.sourceUrl &&
+          message.sourceHash === session.sourceCertificate.sourceHash) {
+        session.sourceAcknowledged = true; publish(session);
+      }
+      return;
+    }
     if (message?.type === 'snapshot' && typeof message.text === 'string' && message.text.length <= 16 * 1024 * 1024) {
       let save; try { save = JSON.parse(message.text); } catch { return; }
       if (!save?.trainer || !Number.isSafeInteger(save.wildN) || save.wildN < 0 ||
         typeof message.clientId !== 'string' || trainerKey(save) !== message.trainerKey) return;
-      if (session.clientId && session.clientId !== message.clientId) {
-        ++session.backgroundGeneration;
-        void activity.release(session.tabId, '游戏页已刷新，请重新开启后台保持活跃');
-        session.controller.cancel('游戏页已刷新，旧方案已取消'); session.payload = null; session.key = '';
-        session.observedAt = 0; session.saveAt = 0; session.liveCounter = null;
-      }
+      if (!sourceObservation(session, port, message)) return;
       if (!Number.isFinite(Number(message.at)) || Number(message.at) < session.saveAt) return;
       session.port = port; session.clientId = message.clientId; session.save = save;
       session.saveAt = Number(message.at);
       observeCounter(session, { ...message, wildN: save.wildN, effectiveWildN: effectiveWildN(save) });
+      restoreSourceCheck(session);
       bridge(session); schedule(session);
     } else if (message?.type === 'counter' && session.port === port && session.save &&
       message.clientId === session.clientId && message.trainerKey === trainerKey(session.save)) {
+      if (!sourceObservation(session, port, message)) return;
       if (!observeCounter(session, message)) return;
       bridge(session); publish(session, true);
       if (!['armed', 'dispatching'].includes(session.controller.view().status) && session.key &&
@@ -283,6 +511,23 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
   async function ui(port, message) {
     const session = sessionFor(panels.get(port));
     const action = message?.type;
+    if (action === 'CHECK_UPDATE') {
+      checkPluginUpdates(true);
+      safePost(port, { type: 'UPDATE_STATE', pluginUpdate: pluginUpdater.view() });
+      return;
+    }
+    if (action === 'OPEN_UPDATER') {
+      try { await openUpdater(); }
+      catch { safePost(port, { type: 'UPDATE_STATE', pluginUpdate: { ...pluginUpdater.view(), error: '无法打开更新页面，请重试', message: '无法打开更新页面，请重试', status: 'error' } }); }
+      return;
+    }
+    if (action === 'CHECK_SOURCE') {
+      const requestId = typeof message.requestId === 'string' && message.requestId.length > 0 && message.requestId.length <= 160 ? message.requestId : null;
+      if (!requestId) { safePost(port, { type: 'CHECK_SOURCE_RESULT', requestId, ok: false, message: '检测请求无效，请重试' }); return; }
+      const result = await checkSource(session);
+      safePost(port, { type: 'CHECK_SOURCE_RESULT', requestId, ok: result.ok === true, code: result.code, message: result.message });
+      return;
+    }
     if (action === 'EXPORT_HISTORY') {
       const requestId = typeof message.requestId === 'string' && message.requestId.length > 0 && message.requestId.length <= 160 ? message.requestId : null;
       if (!requestId) { safePost(port, { type: 'EXPORT_RESULT', ok: false, requestId, message: '导出请求无效，请重试' }); return; }
@@ -335,9 +580,12 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       for (const receiver of waitingPorts) safePost(receiver, response);
     }
     try {
+      if (installLock && (action === 'ARM' || action === 'BACKGROUND' && message.enabled === true))
+        throw new Error('插件正在安装更新，完成后请重新选择目标和开启后台模式');
       if (action === 'CANCEL') { session.actionTouched = true; session.actionError = null; interrupted = null; session.controller.cancel(); schedule(session); }
       else if (action === 'ARM') {
         session.actionTouched = true;
+        if ([...sessions.values()].some(row => row.sourceJob)) throw new Error('游戏逻辑正在检测，请完成后再设置目标');
         if (!planner || !fresh(session)) throw new Error('实时连接尚未就绪，请刷新游戏页');
         if (!snapshotFresh(session)) throw new Error('正在同步最新计数，请稍后再选择目标');
         if (session.pageVisible != null && !session.backgroundReady)
@@ -356,14 +604,17 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
         session.actionError = null; interrupted = null;
       } else if (action === 'BACKGROUND') {
         if (typeof message.enabled !== 'boolean') throw new Error('后台模式参数无效');
-        if (message.enabled && (!snapshotFresh(session) || session.pageVisible !== true || session.backgroundReady !== true))
+        if (message.enabled && [...sessions.values()].some(row => row.sourceJob)) throw new Error('游戏逻辑正在检测，请完成后再开启后台保持活跃');
+        if (message.enabled && (!session.save || !session.ready || !sourceAllowed(session) || session.pageVisible !== true || session.backgroundReady !== true))
           throw new Error('请先回到游戏页面，等待离线结算和弹窗结束，再开启后台保持活跃');
         backgroundGeneration = ++session.backgroundGeneration;
         const owner = session.clientId;
+        const ownerSource = session.sourceId, ownerUrl = session.sourceUrl, ownerDocument = session.documentId;
         session.backgroundFailure = null;
         const result = await activity.set(session.tabId, message.enabled);
         if (backgroundGeneration !== session.backgroundGeneration) { reply(false, '该后台操作已被更新的操作取代'); return; }
-        if (message.enabled && (session.clientId !== owner || !fresh(session) || session.pageVisible !== true || !session.backgroundReady)) {
+        if (message.enabled && (session.clientId !== owner || session.sourceId !== ownerSource ||
+            session.sourceUrl !== ownerUrl || session.documentId !== ownerDocument)) {
           const reason = session.backgroundFailure || '游戏状态已变化，后台模式未启用，请等待离线结算结束后重新开启';
           await activity.release(session.tabId, reason);
           if (backgroundGeneration !== session.backgroundGeneration) { reply(false, '该后台操作已被更新的操作取代'); return; }
@@ -401,21 +652,37 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       port.onMessage.addListener(message => collect(port, message));
       port.onDisconnect.addListener(() => {
         const session = sessions.get(port.sender.tab.id);
-        if (session?.port === port) { session.ready = false; bridge(session); session.port = null; publish(session); }
+        if (session?.port === port) {
+          ++session.sourceGeneration; session.sourceJob?.controller.abort(); session.sourceJob = null;
+          session.cachedCheckKey = null; session.ready = false; session.port = null;
+          bridge(session); publish(session);
+        }
       });
     } else if (port.name === 'shiny-ui') {
       panels.set(port, port.sender.tab.id); publish(sessionFor(port.sender.tab.id));
+      checkPluginUpdates(false);
       port.onMessage.addListener(message => { void ui(port, message); });
       port.onDisconnect.addListener(() => panels.delete(port));
     }
   });
   chrome.action?.onClicked.addListener(tab => { if (Number.isInteger(tab.id)) chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_PANEL' }).catch(() => {}); });
   chrome.tabs?.onRemoved?.addListener(tabId => {
+    desktopNotices.remove(tabId);
     const session = sessions.get(tabId);
+    if (session) stopSourceCheck(session);
     void activity.release(tabId, '游戏页面已关闭');
     if (session?.controller.active()) { session.controller.cancel('游戏页已关闭，旧目标已停止'); observeRoute(session); }
     sessions.delete(tabId);
   });
-  const timer = interval(() => { for (const session of sessions.values()) { bridge(session); publish(session, true); } }, 250);
-  return { sessions, activity, historyReady, positionReady, history: () => history, stop() { clear(timer); return activity.stop(); } };
+  const timer = interval(() => {
+    if (installLock && clock() - installLock.at > 300000) installLock = null;
+    for (const session of sessions.values()) { bridge(session); publish(session, true); }
+    if (panels.size && clock() >= nextUpdatePoll) {
+      nextUpdatePoll = clock() + 60000; checkPluginUpdates(false);
+    }
+  }, 250);
+  void flushUpdateReload();
+  return { sessions, activity, historyReady, positionReady, history: () => history, stop() {
+    clear(timer); pluginUpdater.stop(); desktopNotices.stop(); for (const session of sessions.values()) stopSourceCheck(session); return activity.stop();
+  } };
 }

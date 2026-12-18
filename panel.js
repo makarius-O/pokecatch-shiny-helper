@@ -54,6 +54,7 @@
     });
   };
   const isRareTarget = target => {
+    if (target?.familyPriorityExcluded ?? target?.plan?.familyPriorityExcluded ?? target?.best?.familyPriorityExcluded) return false;
     const family = target?.familyHasRare ?? target?.plan?.familyHasRare ?? target?.best?.familyHasRare;
     if (typeof family === 'boolean') return family;
     const index = target?.rarityIndex ?? target?.plan?.rarityIndex ?? target?.best?.rarityIndex;
@@ -84,8 +85,10 @@
   };
   const targetViewKey = target => {
     const plan = target.plan || target.best || {};
-    return JSON.stringify([target.id, !!target.priority, locationKey(plan), plan.n, plan.entryFrom, plan.entryUntil, !!plan.actualAligned]);
+    return JSON.stringify([target.id, !!target.priority, locationKey(plan), plan.n, plan.entryFrom, plan.entryUntil, !!plan.actualAligned, target.shinyDexCaught === true]);
   };
+  const shinyDexHtml = value => value?.shinyDexCaught === true
+    ? '<span class="dex-caught" title="闪光图鉴曾登记过此宝可梦；不代表当前仓库持有。">（已入图鉴）</span>' : '';
   function routeHtml(plan, target, region, cursor, enabled, alternative = false) {
     const status = entryStatus(plan, cursor), capture = captureInfo(plan, target.id);
     const chapter = String(plan.badge || plan.chapter || '').replace(/^[^·]*·\s*/, '');
@@ -101,7 +104,7 @@
   function targetHtml(target, region, cursor, enabled, opened = new Set()) {
     const plan = target.plan || target.best || {}, alternatives = alternativesOf(target);
     const key = `${region.key}:${target.id}`;
-    return `<article class="target${target.priority ? ' priority' : ''}" data-species="${esc(target.id)}"><div class="target-heading"><strong>${esc(target.name || `#${target.id}`)}</strong><span>#${esc(target.id)} · ${plan.actualAligned ? '已对齐' : '预计'}</span></div>`
+    return `<article class="target${target.priority ? ' priority' : ''}" data-species="${esc(target.id)}"><div class="target-heading"><strong>${esc(target.name || `#${target.id}`)}${shinyDexHtml(target)}</strong><span class="target-meta">#${esc(target.id)} · ${plan.actualAligned ? '已对齐' : '预计'}</span></div>`
       + (target.priority ? '<div class="priority-badge">稀有家族·判定通过</div>' : '')
       + routeHtml(plan, target, region, cursor, enabled)
       + (alternatives.length ? `<details class="alternatives" data-route-details="${esc(key)}"${opened.has(key) ? ' open' : ''}><summary>其他方案（${alternatives.length}）</summary>${alternatives.map(other => `<div class="alternative">${routeHtml(other, target, region, cursor, enabled, true)}</div>`).join('')}</details>` : '')
@@ -109,7 +112,7 @@
   }
   const autoStatus = auto => {
     const a = auto || {}, status = a.status || 'idle';
-    const labels = { idle: '未设置目标', cancelled: '已取消目标', armed: a.stage === 'rechecking' ? '正在核验目标' : a.preparedAt != null ? '等待重进计数'
+    const labels = { idle: '未设置目标', cancelled: '已取消目标', armed: a.stage === 'waiting-link' ? '计数延迟，等待恢复' : a.stage === 'rechecking' ? '正在核验目标' : a.preparedAt != null ? '等待重进计数'
       : a.receivedAt != null ? '正在准备地图' : '等待游戏页确认', dispatching: '正在点击重进',
       completed: '已对齐路线', missed: '已错过窗口', failed: '本次重进失败' };
     return { status, label: labels[status] || status, canCancel: ['armed', 'dispatching', 'failed', 'missed'].includes(status),
@@ -140,18 +143,22 @@
     const next = { ...state };
     if (message.type === 'STATE') {
       if (Object.prototype.hasOwnProperty.call(message, 'payload')) next.payload = message.payload;
+      next.awaitingState = false;
     }
+    if (message.connection && ['live', 'waiting'].includes(message.connection.status)) next.connection = message.connection;
     if (message.counter && (!state.counter || !number(state.counter.observedAt)
       || !number(message.counter.observedAt) || message.counter.observedAt >= state.counter.observedAt)) next.counter = message.counter;
     if (message.autoRoute) next.autoRoute = message.autoRoute;
     const background = message.backgroundActivity;
     if (background && ['off', 'starting', 'on', 'stopping', 'error'].includes(background.status)
-      && (!number(state.backgroundActivity?.at) || !number(background.at) || background.at >= state.backgroundActivity.at)) {
+      && (message.type === 'STATE' || !number(state.backgroundActivity?.at) || !number(background.at) || background.at >= state.backgroundActivity.at)) {
       next.backgroundActivity = background;
+      if (message.type === 'STATE' && ['CONNECTION_LOST', 'BACKGROUND_DISCONNECTED', 'ACK_TIMEOUT'].includes(state.backgroundActionError?.code)) next.backgroundActionError = null;
       if (background.status === 'error') next.backgroundActionError = { action: 'BACKGROUND', code: 'BACKGROUND_ERROR',
         at: background.at, message: background.message || '后台模式已停止，请重新开启。' };
     }
     if (message.status) next.status = message.status;
+    if (message.compatibility && typeof message.compatibility.status === 'string') next.compatibility = message.compatibility;
     if (Array.isArray(message.history)) next.history = message.history;
     if (Object.prototype.hasOwnProperty.call(message, 'historyError')) next.historyError = message.historyError;
     if (message.actionError != null && (!state.pendingRequest || result
@@ -178,6 +185,11 @@
     next.message = next.busy ? state.message : message.message || '';
     return next;
   }
+  function disconnectedState(state) {
+    return { ...state, connected: false, awaitingState: true,
+      connection: { ...state.connection, status: 'waiting', reason: 'ui-port-disconnected', message: '连接暂时中断，正在重连。' },
+      message: '连接暂时中断，正在重连。' };
+  }
   function executionView(state) {
     const auto = state.autoRoute || {}, a = autoStatus(auto);
     const error = [state.localActionError, state.actionError].find(item => item && item.action !== 'BACKGROUND');
@@ -186,40 +198,44 @@
     const errorLabel = error?.action === 'RESTORE' || error?.code === 'INTERRUPTED' ? '上次任务中断'
       : error?.code === 'ACK_TIMEOUT' || error?.code === 'CONNECTION_LOST'
         ? `${actionText(error.action)}结果未确认` : `${actionText(error?.action)}失败`;
-    const label = pending ? `正在${actionText(pending.action)}，等待确认` : error ? errorLabel : a.label;
-    const message = pending ? state.message : auto.message || (a.status === 'idle'
+    const linkWaiting = a.active && (auto.stage === 'waiting-link' || state.connection?.status === 'waiting' || state.connected === false || state.awaitingState === true);
+    const label = pending ? `正在${actionText(pending.action)}，等待确认` : error ? errorLabel : linkWaiting ? '计数延迟，等待恢复' : a.label;
+    const message = pending ? state.message : linkWaiting ? `${state.connection?.message || auto.message || '计数连接暂时不可用。'} 目标保留，恢复后重新核对窗口。` : auto.message || (a.status === 'idle'
       ? '选定目标后，先确认游戏页已接收，再等待重进计数。' : !['live', 'ready'].includes(state.status) ? state.message : '');
     return { ...a, label, message, error: error?.message || (routeFailure ? auto.message || a.label : ''), errorLabel,
       canCancel: a.canCancel || !!error, cancelLabel: !a.active && error ? '清除提示' : '取消目标',
       previousTask: !!error && a.active,
       launcher: error ? `${errorLabel} · 请展开` : pending ? `正在${actionText(pending.action)}`
-        : a.active ? `${auto.targetName || '目标'} · ${a.label}` : routeFailure ? `${a.label} · 请展开` : '' };
+        : a.active ? `${auto.targetName || '目标'} · ${linkWaiting ? '等待计数恢复' : a.label}` : routeFailure ? `${a.label} · 请展开` : '' };
   }
   function backgroundView(state) {
     const value = state.backgroundActivity || { enabled: false, status: 'off' };
     const pending = state.pendingRequest?.action === 'BACKGROUND' ? state.pendingRequest : null;
     const changing = !!pending || ['starting', 'stopping'].includes(value.status);
-    const on = state.connected !== false && value.enabled === true && value.status === 'on';
-    const error = state.backgroundActionError?.message || (value.status === 'error' ? value.message || '后台模式已停止，请重新开启。' : '');
-    const label = changing ? (pending ? pending.enabled ? '正在开启…' : '正在关闭…'
+    const on = value.enabled === true && value.status === 'on';
+    const confirming = state.connected !== true || state.awaitingState === true;
+    const waiting = confirming || state.connection?.status === 'waiting';
+    const error = value.status === 'error' ? value.message || state.backgroundActionError?.message || '后台模式已停止，请重新开启。'
+      : confirming ? '' : state.backgroundActionError?.message || '';
+    const label = confirming ? '后台保活 · 状态待确认' : changing ? (pending ? pending.enabled ? '正在开启…' : '正在关闭…'
       : value.status === 'starting' ? '正在开启…' : '正在关闭…') : on ? '后台保持活跃 · 开' : '后台保持活跃 · 关';
-    const message = error || (changing ? pending ? `正在${pending.enabled ? '开启' : '关闭'}，请等待确认。` : value.message || '正在切换，请等待确认。'
-      : on ? '已启用，可在后台运行' : state.connected === false && value.enabled ? '连接中断，后台状态待确认' : '最小化会停止跳图');
-    return { on, label, message, error, changing, enabled: value.enabled === true,
-      disabled: state.connected !== true || state.busy === true || changing };
+    const message = error || (confirming ? '正在重连，后台状态待确认。' : changing ? pending ? `正在${pending.enabled ? '开启' : '关闭'}，请等待确认。` : value.message || '正在切换，请等待确认。'
+      : on ? waiting ? '保活已开启 · 计数重连中' : '已启用，可在后台运行' : '最小化会停止跳图');
+    return { on, label, message, error, changing, waiting, confirming, enabled: value.enabled === true,
+      disabled: state.connected !== true || state.awaitingState === true || state.busy === true || changing };
   }
   function launcherView(state) {
     const execution = executionView(state), background = backgroundView(state);
     return { text: execution.error ? execution.launcher : background.error ? '后台模式异常 · 请展开'
-      : execution.launcher ? execution.launcher + (background.on ? ' · 后台活跃' : '')
-        : background.changing ? '正在切换后台模式' : background.on ? '后台活跃' : '',
+      : execution.launcher ? execution.launcher + (background.confirming ? ' · 保活待确认' : background.on ? ' · 后台活跃' : '')
+        : background.confirming ? '正在重连 · 保活待确认' : background.changing ? '正在切换后台模式' : background.on ? background.waiting ? '保活已开启 · 计数重连中' : '后台活跃' : '',
     error: !!execution.error || !!background.error || ['failed', 'missed'].includes(execution.status),
     active: execution.active, backgroundOn: background.on };
   }
   const HISTORY_NAMES = { armed: '已设置目标', accepted: '游戏页已接收', prepared: '地图已就绪', dispatching: '正在点击重进',
     completed: '路线核对通过', failed: '重进失败', missed: '错过窗口', cancelled: '已取消', rejected: '设置失败', interrupted: '任务中断',
     'bg-enabled': '后台模式已开启', 'bg-disabled': '后台模式已关闭', 'bg-error': '后台模式异常',
-    rechecking: '正在核验目标', revalidated: '目标核验通过' };
+    rechecking: '正在核验目标', revalidated: '目标核验通过', 'link-waiting': '计数延迟，等待恢复', 'link-restored': '计数连接已恢复' };
   function historyHtml(history, historyError) {
     const rows = (Array.isArray(history) ? history : []).map((row, index) => ({ row, index })).filter(item => item.row && typeof item.row === 'object')
       .sort((a, b) => (Number(b.row.at) || 0) - (Number(a.row.at) || 0) || b.index - a.index).slice(0, 10).map(item => item.row);
@@ -239,6 +255,34 @@
       hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
     return `寻闪助手-执行记录-${parts.year}${parts.month}${parts.day}-${parts.hour}${parts.minute}${parts.second}.json`;
   }
+  function githubUpdateUrl(value) {
+    if (typeof value !== 'string' || !value) return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password && !url.port ? url.href : null;
+    } catch { return null; }
+  }
+  function pluginUpdateView(value, currentVersion = '1.0.25') {
+    const update = value || {}, status = ['unconfigured', 'idle', 'checking', 'latest', 'available', 'empty', 'error'].includes(update.status) ? update.status : 'idle';
+    const current = String(update.currentVersion || currentVersion), latest = typeof update.latestVersion === 'string' ? update.latestVersion : '';
+    const messages = { unconfigured: '尚未配置更新仓库', idle: '等待检查更新', checking: '正在检查更新…', latest: '已是最新正式版',
+      available: '发现新版本，可下载后手动更新', empty: '暂时没有正式发布的版本', error: '检查失败，请稍后重试' };
+    let checked = '尚未检查';
+    if (number(update.checkedAt) && update.checkedAt > 0) {
+      try { checked = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(update.checkedAt)); }
+      catch { /* leave the time unknown */ }
+    }
+    const releaseUrl = githubUpdateUrl(update.releaseUrl), downloadUrl = githubUpdateUrl(update.downloadUrl);
+    const notes = typeof update.notes === 'string' ? update.notes.slice(0, 15000) : '';
+    return { status, available: status === 'available', summary: `版本与更新 · v${current}${status === 'available' ? ' · 有新版' : ''}`,
+      html: `<div class="update-versions"><span>当前 <b>v${esc(current)}</b></span><span>最新 <b>${latest ? `v${esc(latest)}` : '—'}</b></span></div>`
+        + `<div class="update-status${status === 'error' ? ' has-error' : ''}" role="status">${esc(update.message || update.error || messages[status])}</div>`
+        + `<div class="update-checked">检查时间：${esc(checked)}</div>`
+        + `<div class="update-tools"><button type="button" class="update-install" data-action="open-updater">一键更新</button><button type="button" data-action="check-update">${status === 'checking' ? '检查中…' : '检查更新'}</button>`
+        + (status === 'available' && downloadUrl ? `<a href="${esc(downloadUrl)}" target="_blank" rel="noopener noreferrer">下载新版</a>` : '')
+        + (releaseUrl ? `<a href="${esc(releaseUrl)}" target="_blank" rel="noopener noreferrer">发布页</a>` : '') + '</div>'
+        + (notes ? `<div class="update-notes"><strong>更新说明</strong><div>${esc(notes)}</div></div>` : '') };
+  }
   const validPosition = value => value && number(value.x) && number(value.y) ? { x: value.x, y: value.y } : null;
   const clamp = (value, low, high) => Math.max(low, Math.min(Math.max(low, high), value));
   function restorePosition(previous, message) {
@@ -250,7 +294,7 @@
     const margin = Math.min(8, width / 4, height / 4), gap = 8;
     const launcherWidth = Math.min(Number(sizes.launcherWidth) || 180, width - margin * 2);
     const launcherHeight = Math.min(Number(sizes.launcherHeight) || 44, height - margin * 2);
-    const panelWidth = Math.min(420, width - margin * 2);
+    const panelWidth = Math.min(500, width - margin * 2);
     const initial = validPosition(position) || { x: width - launcherWidth - (width <= 520 ? 8 : 20),
       y: height - launcherHeight - (width <= 520 ? 12 : 18) };
     let x = clamp(initial.x, margin, width - launcherWidth - margin);
@@ -258,7 +302,7 @@
     const above = Math.max(0, y - gap - margin), below = Math.max(0, height - y - launcherHeight - gap - margin);
     const direction = locked?.direction || (above >= below ? 'up' : 'down');
     const maxHeight = Math.max(0, height - launcherHeight - gap - margin * 2);
-    const panelHeight = Math.min(locked?.height ?? Math.min(790, Math.max(above, below)), maxHeight);
+    const panelHeight = Math.min(locked?.height ?? Math.min(860, Math.max(above, below)), maxHeight);
     let panelLeft;
     if (open && locked) {
       const offset = clamp(locked.offsetX, -panelWidth + launcherWidth, 0);
@@ -272,7 +316,7 @@
         width: panelWidth, height: panelHeight }, direction };
   }
   const dragDistance = (start, current) => Math.hypot(current.x - start.x, current.y - start.y);
-  const helpers = { cursorOf, entryCursorOf, selectedRegion, targetsOf, boundsOf, entryStatus, captureInfo, locationKey, alternativesOf, isRareTarget, priorityRoute, rankTargets, targetViewKey, targetHtml, autoStatus, actionText, beginAction, expireAction, reduceMessage, executionView, backgroundView, launcherView, historyHtml, exportFileName, validPosition, restorePosition, widgetLayout, dragDistance };
+  const helpers = { cursorOf, entryCursorOf, selectedRegion, targetsOf, boundsOf, entryStatus, captureInfo, locationKey, alternativesOf, isRareTarget, priorityRoute, rankTargets, targetViewKey, shinyDexHtml, targetHtml, autoStatus, actionText, beginAction, expireAction, reduceMessage, disconnectedState, executionView, backgroundView, launcherView, historyHtml, exportFileName, githubUpdateUrl, pluginUpdateView, validPosition, restorePosition, widgetLayout, dragDistance };
   if (typeof module !== 'undefined' && module.exports) module.exports = helpers;
   if (typeof document === 'undefined' || typeof chrome === 'undefined' || !chrome.runtime?.connect) return;
   if (document.getElementById('pokecatch-shiny-planner-host')) return;
@@ -283,10 +327,11 @@
   shadow.append(style);
   const surface = document.createElement('div');
   surface.innerHTML = `<button class="launcher" type="button" data-action="toggle" aria-expanded="true"><span>✦ 寻闪助手</span><span class="launcher-state"></span></button>
-    <section class="panel" aria-label="寻闪助手"><header class="drag-handle" title="拖动标题可移动面板"><div><strong>寻闪助手</strong><small>下一闪 → 选目标 → 到点重进</small></div><div class="header-actions"><button type="button" data-action="position-reset" title="重置位置" aria-label="重置位置">归位</button><button type="button" data-action="refresh" title="重新计算" aria-label="重新计算">↻</button><button type="button" data-action="toggle" aria-label="收起寻闪助手">收起</button></div></header><div class="position-note" role="status" hidden></div>
-    <div class="connection" role="status"></div><div class="background-activity"><div class="background-row"><button type="button" class="background-toggle" data-action="background" aria-pressed="false" title="使用 Chrome 页面调试连接保持活跃；浏览器会显示正在调试提示，点击取消会关闭。">后台保持活跃 · 关</button><details class="background-help"><summary>说明</summary><p>通过 Chrome 页面调试连接保持游戏页活跃，浏览器会显示“正在调试”提示；点击提示中的“取消”会关闭后台模式。先等显示“已启用”，再最小化。跳图完成后继续保持，直到手动关闭、刷新页面或断开连接。电脑休眠时无法运行。</p></details></div><div class="background-status" role="status">最小化会停止跳图</div></div><div class="next-shiny"></div><div class="region-tabs" role="group" aria-label="选择地区"></div>
-    <div class="search"><label for="shiny-species-search">想刷哪只</label><input id="shiny-species-search" type="search" placeholder="宝可梦名称或编号" autocomplete="off"><span class="result-count"></span></div>
-    <div class="target-list"><div class="empty">等待游戏连接…</div></div><footer class="execution"><div class="execution-current" aria-live="polite"></div><details class="execution-history"><summary>执行记录</summary><div class="history-tools"><button class="history-export" type="button" data-action="export-history">导出日志</button><span>仅含执行摘要</span></div><div class="history-export-note" role="status" hidden></div><div class="history-list"></div></details></footer></section>`;
+    <section class="panel" aria-label="寻闪助手"><header class="drag-handle" title="拖动标题可移动面板"><strong>寻闪助手</strong><div class="header-actions"><button type="button" data-action="position-reset" title="重置位置" aria-label="重置位置">归位</button><button type="button" data-action="refresh" title="重新计算" aria-label="重新计算">↻</button><button type="button" data-action="toggle" aria-label="收起寻闪助手">收起</button></div></header><div class="position-note" role="status" hidden></div>
+    <div class="overview"><div class="status-row"><div class="connection" role="status"></div><div class="background-activity"><div class="background-row"><button type="button" class="background-toggle" data-action="background" aria-pressed="false" title="使用 Chrome 页面调试连接保持活跃；浏览器会显示正在调试提示，点击取消会关闭。">后台保持活跃 · 关</button><details class="background-help"><summary>说明</summary><p>先等显示“已启用”，再最小化。计数延迟或消息重连会暂停跳图，目标和保活会保留；恢复后重新核对窗口。执行结束或失败不关闭保活。手动关闭、刷新、离开页面或实际调试连接断开时才停止。Chrome 的“正在调试”提示中点“取消”也会关闭。电脑休眠时无法运行。</p></details></div><div class="background-status" role="status">最小化会停止跳图</div></div></div><div class="next-shiny"></div><div class="region-tabs" role="group" aria-label="选择地区"></div>
+    <div class="compatibility"><button type="button" data-action="check-source">检测逻辑</button><span class="compatibility-note" role="status">等待识别游戏脚本</span></div></div>
+    <div class="search"><label for="shiny-species-search">筛选目标</label><input id="shiny-species-search" type="search" placeholder="输入宝可梦名称或编号" autocomplete="off"><span class="result-count"></span></div>
+    <div class="target-list"><div class="empty">等待游戏连接…</div></div><footer class="execution"><div class="execution-current" aria-live="polite"></div><details class="execution-history"><summary>执行记录</summary><div class="history-tools"><button class="history-export" type="button" data-action="export-history">导出日志</button><span>仅含执行摘要</span></div><div class="history-export-note" role="status" hidden></div><div class="history-list"></div></details><details class="plugin-updates"><summary>版本与更新</summary><div class="update-content"></div></details></footer></section>`;
   shadow.append(surface);
   let mountObserver = null;
   const mount = () => {
@@ -295,14 +340,18 @@
     parent.append(host); mountObserver?.disconnect(); return true;
   };
   if (!mount()) { mountObserver = new MutationObserver(mount); mountObserver.observe(document, { childList: true }); }
-  const refs = Object.fromEntries(['panel', 'launcher', 'launcher-state', 'drag-handle', 'position-note', 'connection', 'background-toggle', 'background-status', 'background-activity', 'next-shiny', 'region-tabs', 'target-list', 'result-count', 'execution', 'execution-current', 'execution-history', 'history-list', 'history-export', 'history-export-note'].map(name => [name, shadow.querySelector(`.${name}`)]));
+  const refs = Object.fromEntries(['panel', 'launcher', 'launcher-state', 'drag-handle', 'position-note', 'connection', 'background-toggle', 'background-status', 'background-activity', 'next-shiny', 'region-tabs', 'target-list', 'result-count', 'execution', 'execution-current', 'execution-history', 'history-list', 'history-export', 'history-export-note', 'plugin-updates', 'update-content'].map(name => [name, shadow.querySelector(`.${name}`)]));
   const search = shadow.querySelector('input');
   let state = { payload: null, autoRoute: null, counter: null, regionKey: null, query: '', limit: 8,
-    open: true, connected: false, busy: false, status: 'connecting', message: '', opened: new Set(), pendingRequest: null,
+    open: true, connected: false, awaitingState: true, connection: { status: 'waiting' }, busy: false, status: 'connecting', message: '', opened: new Set(), pendingRequest: null,
     actionError: null, localActionError: null, backgroundActivity: { enabled: false, status: 'off' }, backgroundActionError: null,
     history: [], historyError: null };
   let port = null, reconnectTimer = null, actionTimer = null, destroyed = false, requestSequence = 0;
   let exportRequestId = null, exportTimer = null;
+  let sourceRequestId = null, sourceTimer = null;
+  let currentVersion = '1.0.25';
+  try { currentVersion = chrome.runtime.getManifest?.().version || currentVersion; } catch { /* extension reload */ }
+  let pluginUpdate = { status: 'idle', currentVersion }, updateContentKey = '';
   const exportUrls = new Map();
   let historyKey = '';
   let priorityView = null;
@@ -315,6 +364,27 @@
   function paintExport() {
     refs['history-export'].disabled = !state.connected || !!exportRequestId;
     refs['history-export'].textContent = exportRequestId ? '导出中…' : '导出日志';
+  }
+  function paintUpdates() {
+    const view = pluginUpdateView(pluginUpdate, currentVersion), summary = refs['plugin-updates'].querySelector('summary');
+    if (summary.textContent !== view.summary) summary.textContent = view.summary;
+    refs['plugin-updates'].classList.toggle('has-update', view.available);
+    if (updateContentKey !== view.html) { refs['update-content'].innerHTML = view.html; updateContentKey = view.html; }
+    const check = refs['update-content'].querySelector('[data-action="check-update"]');
+    if (check) check.disabled = !state.connected || view.status === 'checking' || view.status === 'unconfigured';
+    const install = refs['update-content'].querySelector('[data-action="open-updater"]');
+    if (install) install.disabled = !state.connected;
+  }
+  function requestPluginUpdate() {
+    if (!port || !state.connected || pluginUpdate.status === 'checking' || pluginUpdate.status === 'unconfigured') return;
+    pluginUpdate = { ...pluginUpdate, status: 'checking', message: '正在检查更新…', error: null }; paintUpdates();
+    try { port.postMessage({ type: 'CHECK_UPDATE' }); }
+    catch { pluginUpdate = { ...pluginUpdate, status: 'error', message: '连接中断，更新未检查，请稍后重试' }; paintUpdates(); }
+  }
+  function openPluginUpdater() {
+    if (!port || !state.connected) return;
+    try { port.postMessage({ type: 'OPEN_UPDATER' }); }
+    catch { pluginUpdate = { ...pluginUpdate, status: 'error', message: '连接中断，更新页面未打开，请稍后重试' }; paintUpdates(); }
   }
   function exportNotice(message, error = false) {
     refs['history-export-note'].textContent = message || ''; refs['history-export-note'].hidden = !message;
@@ -353,6 +423,7 @@
       exportNotice(`已导出 ${report.records.length} 条记录。${report.warning ? '保存异常提示已包含在文件中。' : ''}`);
     } catch { exportNotice('日志下载失败，请重试。', true); }
     paintExport();
+    paintUpdates();
   }
   function layoutPosition() {
     layoutFrame = null;
@@ -435,15 +506,15 @@
   }, true);
   function isFresh() {
     const observed = state.counter?.observedAt ?? state.payload?.observedAt;
-    return number(observed) && Date.now() - observed < 2500 && Date.now() - observed > -1000;
+    return number(observed) && Date.now() - observed < 1500 && Date.now() - observed > -1000;
   }
-  function canAct() { return state.connected && !state.busy && isFresh() && state.localReady !== false
+  function canAct() { return state.connected && !state.awaitingState && state.connection?.status !== 'waiting' && !state.busy && isFresh() && state.localReady !== false
     && ['live', 'ready'].includes(state.status) && !!state.payload && state.payload.ok !== false; }
   function paintConnection() {
-    const cursor = cursorOf(state), fresh = isFresh(), ready = fresh && state.localReady !== false && ['live', 'ready'].includes(state.status);
+    const cursor = cursorOf(state), fresh = isFresh(), ready = !state.awaitingState && state.connection?.status !== 'waiting' && fresh && state.localReady !== false && ['live', 'ready'].includes(state.status);
     refs.connection.className = `connection ${state.connected && ready ? 'live' : 'waiting'}`;
-    refs.connection.textContent = `${state.connected && ready ? '实时连接' : state.connected ? '等待实时数据' : '连接中断'}${number(cursor) ? ` · 野遇计数 ${cursor}` : ''}`;
-    refs.connection.title = state.message || (fresh ? '计数由游戏实时观察结果提供。' : '等待新数据期间不会启用新的重进目标。');
+    refs.connection.textContent = `${state.connected && ready ? '实时连接' : state.connected && !state.awaitingState ? '计数延迟，等待恢复' : '正在重连，等待确认'}${number(cursor) ? ` · 野遇计数 ${cursor}` : ''}`;
+    refs.connection.title = state.connection?.message || state.message || (fresh ? '计数由游戏实时观察结果提供。' : '等待新数据期间暂停跳图，已有目标会保留。');
     shadow.querySelectorAll('.arm').forEach(button => { button.disabled = !canAct() || button.dataset.actionable !== 'true'; });
     const cancel = shadow.querySelector('[data-action="cancel"]'); if (cancel) cancel.disabled = !state.connected || state.busy;
     const background = backgroundView(state);
@@ -452,8 +523,20 @@
     refs['background-toggle'].setAttribute('aria-pressed', String(background.on));
     refs['background-status'].textContent = background.message;
     refs['background-activity'].classList.toggle('is-on', background.on);
+    refs['background-activity'].classList.toggle('is-waiting', background.waiting);
     refs['background-activity'].classList.toggle('has-error', !!background.error);
     paintExport();
+    const sourceButton = shadow.querySelector('[data-action="check-source"]');
+    const sourceNote = shadow.querySelector('.compatibility-note');
+    const compatibility = state.compatibility || {};
+    if (sourceButton) {
+      sourceButton.disabled = !state.connected || !!sourceRequestId || ['checking', 'built-in', 'accepted'].includes(compatibility.status)
+        || !compatibility.sourceId || autoStatus(state.autoRoute).active;
+      sourceButton.textContent = sourceRequestId || compatibility.status === 'checking' ? '检测中…' : '检测逻辑';
+    }
+    if (sourceNote) sourceNote.textContent = compatibility.message || '等待识别游戏脚本';
+    const sourceRow = shadow.querySelector('.compatibility');
+    if (sourceRow) sourceRow.hidden = ['built-in', 'accepted'].includes(compatibility.status);
   }
   function paintExecution() {
     const auto = state.autoRoute || {}, a = executionView(state);
@@ -462,13 +545,15 @@
     refs['launcher-state'].textContent = launcher.text;
     refs.launcher.classList.toggle('has-target', launcher.active || launcher.backgroundOn);
     refs.launcher.classList.toggle('has-error', launcher.error);
-    const html = `<div class="step-label">03 执行状态</div><div class="execution-heading"><strong>${esc(a.label)}</strong>${a.canCancel ? `<button type="button" data-action="cancel"${state.connected && !state.busy ? '' : ' disabled'}>${esc(a.cancelLabel)}</button>` : ''}</div>`
+    const idle = !a.active && !a.error && !a.canCancel && !state.pendingRequest && ['idle', 'cancelled'].includes(a.status);
+    refs.execution.classList.toggle('is-idle', idle);
+    const html = `<div class="execution-heading"><strong>${esc(a.label)}</strong>${a.canCancel ? `<button type="button" data-action="cancel"${state.connected && !state.busy ? '' : ' disabled'}>${esc(a.cancelLabel)}</button>` : ''}</div>`
       + (a.error ? `<div class="action-error" role="alert">${esc(a.error)}</div>` : '')
       + (a.previousTask ? `<div class="execution-note">原目标仍在执行：${esc(autoStatus(auto).label)}</div>` : '')
-      + (auto.targetName ? `<div class="execution-target">${esc(auto.targetName)}${auto.regionName ? ` · ${esc(auto.regionName)}` : ''}</div>` : '')
-      + (auto.chapterLabel || auto.step ? `<div class="execution-note">${esc([auto.chapterLabel, auto.step].filter(Boolean).join(' · '))}</div>` : '')
-      + `<div class="execution-note">${esc(a.message)}</div>`
-      + (auto.revalidationMessage ? `<div class="execution-note revalidation-note">${esc(auto.revalidationMessage)}</div>` : '')
+      + (!idle && auto.targetName ? `<div class="execution-target">${esc(auto.targetName)}${auto.regionName ? ` · ${esc(auto.regionName)}` : ''}</div>` : '')
+      + (!idle && (auto.chapterLabel || auto.step) ? `<div class="execution-note">${esc([auto.chapterLabel, auto.step].filter(Boolean).join(' · '))}</div>` : '')
+      + (!idle ? `<div class="execution-note">${esc(a.message)}</div>` : '')
+      + (!idle && auto.revalidationMessage ? `<div class="execution-note revalidation-note">${esc(auto.revalidationMessage)}</div>` : '')
       + (a.status === 'completed' ? '<div class="execution-note">仅确认本次路线，不代表已遇到或抓到目标。</div>' : '');
     if (refs['execution-current'].innerHTML !== html) refs['execution-current'].innerHTML = html;
     const nextHistoryKey = JSON.stringify([state.history, state.historyError]);
@@ -487,8 +572,7 @@
   function paintTargets(region) {
     const targets = rankTargets(region, state.query, entryCursorOf(state), cursorOf(state));
     refs['result-count'].textContent = `${targets.length} 种`;
-    refs['target-list'].innerHTML = region ? `<div class="step-label list-label">02 选目标 <span>不同重进时机可换物种</span></div>`
-      + (targets.length ? targets.slice(0, state.limit).map(target => targetHtml(target, region, entryCursorOf(state), canAct(), state.opened)).join('')
+    refs['target-list'].innerHTML = region ? (targets.length ? targets.slice(0, state.limit).map(target => targetHtml(target, region, entryCursorOf(state), canAct(), state.opened)).join('')
         + (targets.length > state.limit ? `<button type="button" class="show-more" data-action="more">再显示 ${Math.min(8, targets.length - state.limit)} 种</button>` : '')
         : `<div class="empty">${state.query ? '本地区下一闪没有匹配目标。试试其他地区。' : '当前暂无可用方案。'}</div>`) : '<div class="empty">等待游戏数据…</div>';
     rememberTargetView(region, targets);
@@ -557,14 +641,13 @@
     else {
       const n = region.nextIndex, remaining = number(n) && number(cursor) ? n - cursor + 1 : region.remaining;
       const here = region.current ? payload.nextShiny?.nextHere : null;
-      refs['next-shiny'].innerHTML = `<div class="step-label">01 下一闪 · ${esc(region.name || REGION_NAMES[region.key] || region.key)}</div>`
-        + `<div class="countdown"><b class="countdown-value">${number(remaining) && remaining > 0 ? remaining : '—'}</b><span class="countdown-suffix">${number(remaining) && remaining > 0 ? '只野怪后' : '正在重算'}</span><small>${number(n) ? `闪号 #${n}` : '闪号待计算'}</small></div>`
-        + `<div class="next-note">${region.done ? '图鉴已齐' : '图鉴未齐'}${region.shinyMult > 1 ? ` · 星桃果 ×${esc(region.shinyMult)}` : ' · 无闪率树果'}</div>`
-        + (here?.species ? `<div class="here-species">当前路线${here.viaNodeTable ? '' : '预计'}：${esc(here.species)}${here.forms?.length > 1 ? '（含进化形态）' : ''}</div>` : '');
+      refs['next-shiny'].innerHTML = `<div class="next-summary"><div class="countdown"><span class="next-region">${esc(region.name || REGION_NAMES[region.key] || region.key)}下一闪</span><b class="countdown-value">${number(remaining) && remaining > 0 ? remaining : '—'}</b><span class="countdown-suffix">${number(remaining) && remaining > 0 ? '只野怪后' : '正在重算'}</span></div><div class="next-meta"><span>${number(n) ? `闪号 #${n}` : '闪号待计算'}</span>`
+        + `<span class="next-note">${region.done ? '图鉴已齐' : '图鉴未齐'}${region.shinyMult > 1 ? ` · 星桃果 ×${esc(region.shinyMult)}` : ' · 无闪率树果'}</span></div></div>`
+        + (here?.species ? `<div class="here-species">当前路线${here.viaNodeTable ? '' : '预计'}：${esc(here.species)}${shinyDexHtml(here)}${here.forms?.length > 1 ? '（含进化形态）' : ''}</div>` : '');
     }
     refs['region-tabs'].innerHTML = regionsOf(payload).map(r => {
       const remaining = number(r.nextIndex) && number(cursor) ? r.nextIndex - cursor + 1 : r.remaining;
-      return `<button type="button" data-action="region" data-reg="${esc(r.key)}" class="region-tab${r.key === region?.key ? ' selected' : ''}" aria-pressed="${r.key === region?.key}"><strong>${esc(r.name || REGION_NAMES[r.key] || r.key)}${r.current ? ' · 当前' : ''}</strong><span class="region-remaining" data-next="${esc(r.nextIndex)}">${number(remaining) && remaining > 0 ? `还要 ${remaining} 只` : '重算中'}</span></button>`;
+      return `<button type="button" data-action="region" data-reg="${esc(r.key)}" class="region-tab${r.key === region?.key ? ' selected' : ''}" aria-pressed="${r.key === region?.key}"${r.current ? ' title="当前所在地区"' : ''}><strong>${esc(r.name || REGION_NAMES[r.key] || r.key)}${r.current ? ' <i aria-label="当前地区">·</i>' : ''}</strong><span class="region-remaining" data-next="${esc(r.nextIndex)}">${number(remaining) && remaining > 0 ? `还要 ${remaining} 只` : '重算中'}</span></button>`;
     }).join('');
     paintTargets(region);
     paintCounter();
@@ -584,8 +667,24 @@
     }, 10000);
     paint();
     try { port.postMessage(message); } catch {
-      state = expireAction(state, Date.now(), `${actionText(message.type)}结果未确认：连接中断，请刷新游戏后重试。`);
-      state.connected = false; clearTimeout(actionTimer); paint();
+      state = disconnectedState(expireAction(state, Date.now(), `${actionText(message.type)}结果未确认：正在重新连接，请等待状态确认。`));
+      clearTimeout(actionTimer); scheduleReconnect(); paint();
+    }
+  }
+  function requestSourceCheck() {
+    if (!port || !state.connected || sourceRequestId) return;
+    const requestId = `source-${Date.now().toString(36)}-${(++requestSequence).toString(36)}`;
+    sourceRequestId = requestId;
+    state.compatibility = { ...state.compatibility, status: 'checking', message: '正在检测游戏逻辑…' };
+    clearTimeout(sourceTimer);
+    sourceTimer = setTimeout(() => {
+      if (sourceRequestId !== requestId) return; sourceRequestId = null;
+      state.compatibility = { ...state.compatibility, status: 'rejected', message: '检测结果未确认，请稍后重试' }; paintConnection();
+    }, 45000);
+    paintConnection();
+    try { port.postMessage({ type: 'CHECK_SOURCE', requestId }); } catch {
+      clearTimeout(sourceTimer); sourceRequestId = null;
+      state.compatibility = { ...state.compatibility, status: 'rejected', message: '连接中断，检测未完成' }; paintConnection();
     }
   }
   shadow.addEventListener('click', event => {
@@ -599,6 +698,9 @@
     else if (action === 'arm') send({ type: 'ARM', targetId: Number(button.dataset.target), reg: button.dataset.reg, locationKey: button.dataset.location, n: Number(button.dataset.n) });
     else if (action === 'cancel') send({ type: 'CANCEL' });
     else if (action === 'refresh') send({ type: 'REFRESH' });
+    else if (action === 'check-source') requestSourceCheck();
+    else if (action === 'check-update') requestPluginUpdate();
+    else if (action === 'open-updater') openPluginUpdater();
     else if (action === 'background') send({ type: 'BACKGROUND', enabled: !backgroundView(state).enabled });
   });
   shadow.addEventListener('toggle', event => {
@@ -611,9 +713,26 @@
   chrome.runtime.onMessage.addListener(message => { if (message?.type === 'TOGGLE_PANEL') { state.open = !state.open; layoutLock = null; paint(); } });
   function connect() {
     if (destroyed) return;
+    clearTimeout(reconnectTimer); reconnectTimer = null;
     try {
-      port = chrome.runtime.connect({ name: 'shiny-ui' }); state.connected = true; state.status = 'connecting';
-      port.onMessage.addListener(message => {
+      const connectedPort = chrome.runtime.connect({ name: 'shiny-ui' }); port = connectedPort;
+      state.connected = true; state.awaitingState = true; state.status = 'connecting';
+      connectedPort.onMessage.addListener(message => {
+        if (port !== connectedPort) return;
+        if (message?.type === 'UPDATE_STATE') {
+          if (message.pluginUpdate && typeof message.pluginUpdate === 'object') pluginUpdate = message.pluginUpdate;
+          paintUpdates(); return;
+        }
+        if (message?.type === 'STATE' && message.pluginUpdate && typeof message.pluginUpdate === 'object') {
+          pluginUpdate = message.pluginUpdate; paintUpdates();
+        }
+        if (message?.type === 'CHECK_SOURCE_RESULT') {
+          if (message.requestId !== sourceRequestId) return;
+          clearTimeout(sourceTimer); sourceTimer = null; sourceRequestId = null;
+          if (message.code === 'STALE_SOURCE') { paintConnection(); return; }
+          state.compatibility = { ...state.compatibility, status: message.ok ? 'accepted' : 'rejected', message: message.message || '检测未完成' };
+          paintConnection(); return;
+        }
         if (message?.type === 'EXPORT_RESULT') { finishExport(message); return; }
         if (message?.type === 'POSITION_RESULT') {
           if (message.requestId && message.requestId !== positionRequestId) return;
@@ -628,23 +747,24 @@
         if (!state.pendingRequest) clearTimeout(actionTimer);
         if (message.type === 'STATE') paint(); else paintCounter();
       });
-      port.onDisconnect.addListener(() => {
-        void chrome.runtime.lastError; port = null;
-        failExport('连接中断，日志未导出，请恢复连接后重试。');
-        state = expireAction(state, Date.now(), '操作结果未确认：连接中断，请核对执行状态后重新设置。');
-        if (state.backgroundActivity?.enabled || state.backgroundActivity?.status === 'starting') {
-          const message = '连接中断，后台状态无法确认；重连后请重新开启。';
-          state.backgroundActionError = { action: 'BACKGROUND', code: 'BACKGROUND_DISCONNECTED', at: Date.now(), message };
-          state.backgroundActivity = { enabled: false, status: 'error', at: Date.now(), message };
+      connectedPort.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError; if (port !== connectedPort) return; port = null;
+        if (sourceRequestId) {
+          clearTimeout(sourceTimer); sourceTimer = null; sourceRequestId = null;
+          state.compatibility = { ...state.compatibility, status: 'rejected', message: '连接中断，检测未完成，请重试' };
         }
-        state.connected = false; clearTimeout(actionTimer);
-        state.message = '连接中断，等待重新连接。'; paint();
-        if (!destroyed) reconnectTimer = setTimeout(connect, 1500);
+        failExport('连接中断，日志未导出，请恢复连接后重试。');
+        state = disconnectedState(expireAction(state, Date.now(), '操作结果未确认：正在重连，恢复后核对执行状态。'));
+        clearTimeout(actionTimer); paint(); scheduleReconnect();
       });
       send({ type: 'REFRESH' });
       if (queuedPosition !== undefined) savePosition(queuedPosition);
-    } catch { state.connected = false; state.message = '插件已更新，请刷新游戏。'; }
+    } catch { port = null; state = disconnectedState(state); scheduleReconnect(); }
     paint();
+  }
+  function scheduleReconnect() {
+    clearTimeout(reconnectTimer);
+    if (!destroyed) reconnectTimer = setTimeout(connect, 1500);
   }
   window.addEventListener('message', event => {
     const m = event.data;
@@ -656,6 +776,6 @@
   const freshnessTimer = setInterval(paintConnection, 500);
   window.addEventListener('resize', () => { if (dragging) finishDrag(true); layoutLock = null; scheduleLayout(); });
   if (typeof ResizeObserver !== 'undefined') { launcherObserver = new ResizeObserver(scheduleLayout); launcherObserver.observe(refs.launcher); }
-  window.addEventListener('pagehide', () => { destroyed = true; clearInterval(freshnessTimer); clearTimeout(reconnectTimer); clearTimeout(actionTimer); clearTimeout(exportTimer); exportRequestId = null; for (const [url, timer] of exportUrls) { clearTimeout(timer); URL.revokeObjectURL(url); } exportUrls.clear(); mountObserver?.disconnect(); launcherObserver?.disconnect(); if (layoutFrame != null) window.cancelAnimationFrame?.(layoutFrame); port?.disconnect(); }, { once: true });
+  window.addEventListener('pagehide', () => { destroyed = true; clearInterval(freshnessTimer); clearTimeout(reconnectTimer); clearTimeout(actionTimer); clearTimeout(exportTimer); clearTimeout(sourceTimer); sourceRequestId = null; exportRequestId = null; for (const [url, timer] of exportUrls) { clearTimeout(timer); URL.revokeObjectURL(url); } exportUrls.clear(); mountObserver?.disconnect(); launcherObserver?.disconnect(); if (layoutFrame != null) window.cancelAnimationFrame?.(layoutFrame); port?.disconnect(); }, { once: true });
   paint(); connect();
 })();
