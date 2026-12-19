@@ -113,13 +113,13 @@
   const autoStatus = auto => {
     const a = auto || {}, status = a.status || 'idle';
     const labels = { idle: '未设置目标', cancelled: '已取消目标', armed: a.stage === 'waiting-link' ? '计数延迟，等待恢复' : a.stage === 'rechecking' ? '正在核验目标' : a.preparedAt != null ? '等待重进计数'
-      : a.receivedAt != null ? '正在准备地图' : '等待游戏页确认', dispatching: '正在点击重进',
+      : a.receivedAt != null ? '正在准备章节' : '等待游戏页确认', dispatching: '正在重进章节',
       completed: '已对齐路线', missed: '已错过窗口', failed: '本次重进失败' };
     return { status, label: labels[status] || status, canCancel: ['armed', 'dispatching', 'failed', 'missed'].includes(status),
       active: status === 'armed' || status === 'dispatching' };
   };
   const actionText = action => action === 'ARM' ? '设置目标' : action === 'CANCEL' ? '取消目标'
-    : action === 'BACKGROUND' ? '切换后台模式' : '重新计算';
+    : action === 'BACKGROUND' ? '切换后台模式' : action === 'AUTO_COLLECT' ? '切换自动追踪' : '重新计算';
   function beginAction(state, message, requestId, now) {
     return { ...state, busy: true, latestRequestId: requestId, unconfirmedRequest: null,
       pendingRequest: { requestId, action: message.type, at: now, targetId: message.targetId ?? null, enabled: message.enabled },
@@ -129,9 +129,9 @@
     const pending = state.pendingRequest;
     if (!pending || (!reason && now - pending.at < 10000)) return state;
     const message = reason || (pending.action === 'BACKGROUND' ? '切换后台模式结果未确认，请查看后台状态后重试。'
-      : `${actionText(pending.action)}结果未确认，请核对执行状态或取消后重选。`);
+      : pending.action === 'AUTO_COLLECT' ? '自动追踪切换结果未确认，请核对开关状态后重试。' : `${actionText(pending.action)}结果未确认，请核对执行状态或取消后重选。`);
     return { ...state, busy: false, pendingRequest: null, unconfirmedRequest: pending,
-      [pending.action === 'BACKGROUND' ? 'backgroundActionError' : 'localActionError']:
+      [pending.action === 'BACKGROUND' ? 'backgroundActionError' : pending.action === 'AUTO_COLLECT' ? 'autoCollectActionError' : 'localActionError']:
         { ...pending, code: reason ? 'CONNECTION_LOST' : 'ACK_TIMEOUT', at: now, message }, message };
   }
   function reduceMessage(state, message) {
@@ -149,6 +149,10 @@
     if (message.counter && (!state.counter || !number(state.counter.observedAt)
       || !number(message.counter.observedAt) || message.counter.observedAt >= state.counter.observedAt)) next.counter = message.counter;
     if (message.autoRoute) next.autoRoute = message.autoRoute;
+    if (message.autoCollect && typeof message.autoCollect.enabled === 'boolean') {
+      next.autoCollect = message.autoCollect;
+      if (message.type === 'STATE' && ['CONNECTION_LOST', 'ACK_TIMEOUT'].includes(state.autoCollectActionError?.code)) next.autoCollectActionError = null;
+    }
     const background = message.backgroundActivity;
     if (background && ['off', 'starting', 'on', 'stopping', 'error'].includes(background.status)
       && (message.type === 'STATE' || !number(state.backgroundActivity?.at) || !number(background.at) || background.at >= state.backgroundActivity.at)) {
@@ -164,6 +168,7 @@
     if (message.actionError != null && (!state.pendingRequest || result
       || message.actionError?.requestId === state.pendingRequest.requestId)) {
       if (message.actionError.action === 'BACKGROUND') next.backgroundActionError = message.actionError;
+      else if (message.actionError.action === 'AUTO_COLLECT') next.autoCollectActionError = message.actionError;
       else next.actionError = message.actionError;
     }
     if (result) {
@@ -172,6 +177,9 @@
         if (message.ok === true) next.backgroundActionError = null;
         else next.backgroundActionError = message.actionError?.action === 'BACKGROUND' ? message.actionError : {
           ...pending, at: Date.now(), code: 'BACKGROUND_REJECTED', message: message.message || '后台模式切换失败，请重试。' };
+      } else if (message.action === 'AUTO_COLLECT') {
+        next.autoCollectActionError = message.ok === true ? null : message.actionError || {
+          ...pending, at: Date.now(), code: 'AUTO_COLLECT_REJECTED', message: message.message || '自动追踪切换失败，请重试。' };
       } else if (message.ok === true && ['ARM', 'CANCEL'].includes(message.action)) {
         next.actionError = null; next.localActionError = null;
       } else if (message.ok !== true) {
@@ -180,7 +188,7 @@
       }
     } else if (message.type === 'STATUS' && message.status === 'error' && message.message) {
       // Preserve errors from an older host until all tabs have been refreshed.
-      next.localActionError = { action: state.pendingRequest?.action || 'ARM', message: message.message, code: 'HOST_ERROR' };
+      next[state.pendingRequest?.action === 'AUTO_COLLECT' ? 'autoCollectActionError' : 'localActionError'] = { action: state.pendingRequest?.action || 'ARM', message: message.message, code: 'HOST_ERROR' };
     }
     next.message = next.busy ? state.message : message.message || '';
     return next;
@@ -192,8 +200,8 @@
   }
   function executionView(state) {
     const auto = state.autoRoute || {}, a = autoStatus(auto);
-    const error = [state.localActionError, state.actionError].find(item => item && item.action !== 'BACKGROUND');
-    const pending = state.pendingRequest?.action === 'BACKGROUND' ? null : state.pendingRequest;
+    const error = [state.localActionError, state.actionError].find(item => item && !['BACKGROUND', 'AUTO_COLLECT'].includes(item.action));
+    const pending = ['BACKGROUND', 'AUTO_COLLECT'].includes(state.pendingRequest?.action) ? null : state.pendingRequest;
     const routeFailure = ['failed', 'missed'].includes(a.status);
     const errorLabel = error?.action === 'RESTORE' || error?.code === 'INTERRUPTED' ? '上次任务中断'
       : error?.code === 'ACK_TIMEOUT' || error?.code === 'CONNECTION_LOST'
@@ -224,15 +232,31 @@
     return { on, label, message, error, changing, waiting, confirming, enabled: value.enabled === true,
       disabled: state.connected !== true || state.awaitingState === true || state.busy === true || changing };
   }
-  function launcherView(state) {
-    const execution = executionView(state), background = backgroundView(state);
-    return { text: execution.error ? execution.launcher : background.error ? '后台模式异常 · 请展开'
-      : execution.launcher ? execution.launcher + (background.confirming ? ' · 保活待确认' : background.on ? ' · 后台活跃' : '')
-        : background.confirming ? '正在重连 · 保活待确认' : background.changing ? '正在切换后台模式' : background.on ? background.waiting ? '保活已开启 · 计数重连中' : '后台活跃' : '',
-    error: !!execution.error || !!background.error || ['failed', 'missed'].includes(execution.status),
-    active: execution.active, backgroundOn: background.on };
+  function autoCollectView(state) {
+    const value = state.autoCollect || { enabled: false, status: 'off' };
+    const pending = state.pendingRequest?.action === 'AUTO_COLLECT' ? state.pendingRequest : null;
+    const confirming = state.connected !== true || state.awaitingState === true;
+    const enabled = value.enabled === true;
+    const rounds = Number.isSafeInteger(value.rounds) && value.rounds > 0 ? value.rounds : 0;
+    const error = confirming ? '' : state.autoCollectActionError?.message || (value.status === 'error' ? value.message || '自动追踪已暂停。' : '');
+    const message = pending ? `正在${pending.enabled ? '开启' : '关闭'}自动追踪…`
+      : confirming ? '正在重连，自动追踪状态待确认'
+        : error || value.message || (enabled ? value.targetName ? `正在追踪${value.targetName}，入图鉴后继续下一轮` : '正在选择下一个目标…' : '按地区和列表顺序，抓到后继续下一轮');
+    return { enabled, confirming, error, message, rounds, changing: !!pending,
+      disabled: state.connected !== true || state.awaitingState === true || state.busy === true,
+      waiting: enabled && ['waiting-link', 'waiting-settings', 'retrying', 'empty'].includes(value.status),
+      progress: rounds ? `已入图鉴 ${rounds} 只` : '',
+      launcher: enabled ? value.targetName ? `自动追踪 · ${value.targetName}` : '自动追踪 · 等待方案' : '' };
   }
-  const HISTORY_NAMES = { armed: '已设置目标', accepted: '游戏页已接收', prepared: '地图已就绪', dispatching: '正在点击重进',
+  function launcherView(state) {
+    const execution = executionView(state), background = backgroundView(state), collector = autoCollectView(state);
+    return { text: execution.error ? execution.launcher : background.error ? '后台模式异常 · 请展开'
+      : collector.error ? '自动追踪异常 · 请展开' : execution.launcher ? execution.launcher + (background.confirming ? ' · 保活待确认' : background.on ? ' · 后台活跃' : '')
+        : collector.enabled ? collector.launcher + (background.on ? ' · 后台活跃' : '') : background.confirming ? '正在重连 · 保活待确认' : background.changing ? '正在切换后台模式' : background.on ? background.waiting ? '保活已开启 · 计数重连中' : '后台活跃' : '',
+    error: !!execution.error || !!background.error || !!collector.error || ['failed', 'missed'].includes(execution.status),
+    active: execution.active || collector.enabled, backgroundOn: background.on };
+  }
+  const HISTORY_NAMES = { armed: '已设置目标', accepted: '游戏页已接收', prepared: '章节已就绪', dispatching: '正在重进章节',
     completed: '路线核对通过', failed: '重进失败', missed: '错过窗口', cancelled: '已取消', rejected: '设置失败', interrupted: '任务中断',
     'bg-enabled': '后台模式已开启', 'bg-disabled': '后台模式已关闭', 'bg-error': '后台模式异常',
     rechecking: '正在核验目标', revalidated: '目标核验通过', 'link-waiting': '计数延迟，等待恢复', 'link-restored': '计数连接已恢复' };
@@ -262,7 +286,7 @@
       return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password && !url.port ? url.href : null;
     } catch { return null; }
   }
-  function pluginUpdateView(value, currentVersion = '1.0.27') {
+  function pluginUpdateView(value, currentVersion = '1.0.28') {
     const update = value || {}, status = ['unconfigured', 'idle', 'checking', 'latest', 'available', 'empty', 'error'].includes(update.status) ? update.status : 'idle';
     const current = String(update.currentVersion || currentVersion), latest = typeof update.latestVersion === 'string' ? update.latestVersion : '';
     const messages = { unconfigured: '尚未配置更新仓库', idle: '等待检查更新', checking: '正在检查更新…', latest: '已是最新正式版',
@@ -316,7 +340,7 @@
         width: panelWidth, height: panelHeight }, direction };
   }
   const dragDistance = (start, current) => Math.hypot(current.x - start.x, current.y - start.y);
-  const helpers = { cursorOf, entryCursorOf, selectedRegion, targetsOf, boundsOf, entryStatus, captureInfo, locationKey, alternativesOf, isRareTarget, priorityRoute, rankTargets, targetViewKey, shinyDexHtml, targetHtml, autoStatus, actionText, beginAction, expireAction, reduceMessage, disconnectedState, executionView, backgroundView, launcherView, historyHtml, exportFileName, githubUpdateUrl, pluginUpdateView, validPosition, restorePosition, widgetLayout, dragDistance };
+  const helpers = { cursorOf, entryCursorOf, selectedRegion, targetsOf, boundsOf, entryStatus, captureInfo, locationKey, alternativesOf, isRareTarget, priorityRoute, rankTargets, targetViewKey, shinyDexHtml, targetHtml, autoStatus, actionText, beginAction, expireAction, reduceMessage, disconnectedState, executionView, backgroundView, autoCollectView, launcherView, historyHtml, exportFileName, githubUpdateUrl, pluginUpdateView, validPosition, restorePosition, widgetLayout, dragDistance };
   if (typeof module !== 'undefined' && module.exports) module.exports = helpers;
   if (typeof document === 'undefined' || typeof chrome === 'undefined' || !chrome.runtime?.connect) return;
   if (document.getElementById('pokecatch-shiny-planner-host')) return;
@@ -331,6 +355,7 @@
     <div class="overview"><div class="status-row"><div class="connection" role="status"></div><div class="background-activity"><div class="background-row"><button type="button" class="background-toggle" data-action="background" aria-pressed="false" title="使用 Chrome 页面调试连接保持活跃；浏览器会显示正在调试提示，点击取消会关闭。">后台保持活跃 · 关</button><details class="background-help"><summary>说明</summary><p>先等显示“已启用”，再最小化。计数延迟或消息重连会暂停跳图，目标和保活会保留；恢复后重新核对窗口。执行结束或失败不关闭保活。手动关闭、刷新、离开页面或实际调试连接断开时才停止。Chrome 的“正在调试”提示中点“取消”也会关闭。电脑休眠时无法运行。</p></details></div><div class="background-status" role="status">最小化会停止跳图</div></div></div><div class="next-shiny"></div><div class="region-tabs" role="group" aria-label="选择地区"></div>
     <div class="compatibility"><button type="button" data-action="check-source">检测逻辑</button><span class="compatibility-note" role="status">等待识别游戏脚本</span></div></div>
     <div class="search"><label for="shiny-species-search">筛选目标</label><input id="shiny-species-search" type="search" placeholder="输入宝可梦名称或编号" autocomplete="off"><label class="dex-filter" title="隐藏闪光图鉴已登记的目标，不影响正在执行的目标。"><input id="shiny-hide-registered" type="checkbox">隐藏已入图鉴</label><span class="result-count"></span></div>
+    <div class="auto-collect"><div class="auto-collect-row"><label class="auto-collect-switch" title="按关都、城都、丰缘、神奥、合众、卡洛斯，再按各区列表顺序选择未入闪光图鉴且捕捉判定通过的目标；捕捉后自动选择下一轮。搜索和筛选不改变自动顺序。"><input id="shiny-auto-collect" type="checkbox" aria-describedby="shiny-auto-collect-status">自动追踪未入图鉴</label><span class="auto-collect-progress"></span></div><div id="shiny-auto-collect-status" class="auto-collect-status" role="status"></div></div>
     <div class="target-list"><div class="empty">等待游戏连接…</div></div><footer class="execution"><div class="execution-current" aria-live="polite"></div><details class="execution-history"><summary>执行记录</summary><div class="history-tools"><button class="history-export" type="button" data-action="export-history">导出日志</button><span>仅含执行摘要</span></div><div class="history-export-note" role="status" hidden></div><div class="history-list"></div></details><details class="plugin-updates"><summary>版本与更新</summary><div class="update-content"></div></details></footer></section>`;
   shadow.append(surface);
   let mountObserver = null;
@@ -340,18 +365,18 @@
     parent.append(host); mountObserver?.disconnect(); return true;
   };
   if (!mount()) { mountObserver = new MutationObserver(mount); mountObserver.observe(document, { childList: true }); }
-  const refs = Object.fromEntries(['panel', 'launcher', 'launcher-state', 'drag-handle', 'position-note', 'connection', 'background-toggle', 'background-status', 'background-activity', 'next-shiny', 'region-tabs', 'target-list', 'result-count', 'execution', 'execution-current', 'execution-history', 'history-list', 'history-export', 'history-export-note', 'plugin-updates', 'update-content'].map(name => [name, shadow.querySelector(`.${name}`)]));
-  const search = shadow.querySelector('#shiny-species-search'), hideRegisteredInput = shadow.querySelector('#shiny-hide-registered');
+  const refs = Object.fromEntries(['panel', 'launcher', 'launcher-state', 'drag-handle', 'position-note', 'connection', 'background-toggle', 'background-status', 'background-activity', 'next-shiny', 'region-tabs', 'auto-collect', 'auto-collect-status', 'auto-collect-progress', 'target-list', 'result-count', 'execution', 'execution-current', 'execution-history', 'history-list', 'history-export', 'history-export-note', 'plugin-updates', 'update-content'].map(name => [name, shadow.querySelector(`.${name}`)]));
+  const search = shadow.querySelector('#shiny-species-search'), hideRegisteredInput = shadow.querySelector('#shiny-hide-registered'), autoCollectInput = shadow.querySelector('#shiny-auto-collect');
   const HIDE_REGISTERED_KEY = 'shinyHideRegisteredV1';
   let hidePreferenceTouched = false, hideWritesPending = 0, hideWriteChain = Promise.resolve();
   let state = { payload: null, autoRoute: null, counter: null, regionKey: null, query: '', hideRegistered: false, limit: 8,
     open: true, connected: false, awaitingState: true, connection: { status: 'waiting' }, busy: false, status: 'connecting', message: '', opened: new Set(), pendingRequest: null,
-    actionError: null, localActionError: null, backgroundActivity: { enabled: false, status: 'off' }, backgroundActionError: null,
+    actionError: null, localActionError: null, autoCollect: { enabled: false, status: 'off' }, autoCollectActionError: null, backgroundActivity: { enabled: false, status: 'off' }, backgroundActionError: null,
     history: [], historyError: null };
   let port = null, reconnectTimer = null, actionTimer = null, destroyed = false, requestSequence = 0;
   let exportRequestId = null, exportTimer = null;
   let sourceRequestId = null, sourceTimer = null;
-  let currentVersion = '1.0.27';
+  let currentVersion = '1.0.28';
   try { currentVersion = chrome.runtime.getManifest?.().version || currentVersion; } catch { /* extension reload */ }
   let pluginUpdate = { status: 'idle', currentVersion }, updateContentKey = '';
   const exportUrls = new Map();
@@ -517,7 +542,19 @@
     refs.connection.className = `connection ${state.connected && ready ? 'live' : 'waiting'}`;
     refs.connection.textContent = `${state.connected && ready ? '实时连接' : state.connected && !state.awaitingState ? '计数延迟，等待恢复' : '正在重连，等待确认'}${number(cursor) ? ` · 野遇计数 ${cursor}` : ''}`;
     refs.connection.title = state.connection?.message || state.message || (fresh ? '计数由游戏实时观察结果提供。' : '等待新数据期间暂停跳图，已有目标会保留。');
-    shadow.querySelectorAll('.arm').forEach(button => { button.disabled = !canAct() || button.dataset.actionable !== 'true'; });
+    shadow.querySelectorAll('.arm').forEach(button => {
+      button.disabled = !canAct() || button.dataset.actionable !== 'true';
+      button.title = state.autoCollect?.enabled === true ? '手动选择会关闭自动追踪。' : '';
+    });
+    const collector = autoCollectView(state);
+    autoCollectInput.checked = collector.enabled;
+    autoCollectInput.disabled = collector.disabled;
+    autoCollectInput.setAttribute('aria-busy', String(collector.changing));
+    if (refs['auto-collect-status'].textContent !== collector.message) refs['auto-collect-status'].textContent = collector.message;
+    if (refs['auto-collect-progress'].textContent !== collector.progress) refs['auto-collect-progress'].textContent = collector.progress;
+    refs['auto-collect'].classList.toggle('is-on', collector.enabled);
+    refs['auto-collect'].classList.toggle('is-waiting', collector.waiting || collector.confirming);
+    refs['auto-collect'].classList.toggle('has-error', !!collector.error);
     const cancel = shadow.querySelector('[data-action="cancel"]'); if (cancel) cancel.disabled = !state.connected || state.busy;
     const background = backgroundView(state);
     refs['background-toggle'].textContent = background.label;
@@ -547,7 +584,7 @@
     refs['launcher-state'].textContent = launcher.text;
     refs.launcher.classList.toggle('has-target', launcher.active || launcher.backgroundOn);
     refs.launcher.classList.toggle('has-error', launcher.error);
-    const idle = !a.active && !a.error && !a.canCancel && !state.pendingRequest && ['idle', 'cancelled'].includes(a.status);
+    const idle = !a.active && !a.error && !a.canCancel && (!state.pendingRequest || state.pendingRequest.action === 'AUTO_COLLECT') && ['idle', 'cancelled'].includes(a.status);
     refs.execution.classList.toggle('is-idle', idle);
     const html = `<div class="execution-heading"><strong>${esc(a.label)}</strong>${a.canCancel ? `<button type="button" data-action="cancel"${state.connected && !state.busy ? '' : ' disabled'}>${esc(a.cancelLabel)}</button>` : ''}</div>`
       + (a.error ? `<div class="action-error" role="alert">${esc(a.error)}</div>` : '')
@@ -660,6 +697,7 @@
     if (!port || !state.connected || state.busy) return;
     if (message.type === 'ARM' && !canAct()) return;
     if (message.type === 'BACKGROUND' && backgroundView(state).disabled) return;
+    if (message.type === 'AUTO_COLLECT' && autoCollectView(state).disabled) return;
     const requestId = `${Date.now().toString(36)}-${(++requestSequence).toString(36)}`;
     message = { ...message, requestId };
     state = beginAction(state, message, requestId, Date.now());
@@ -728,6 +766,11 @@
       catch { done(true); }
     }));
   }
+  autoCollectInput.addEventListener('change', () => {
+    const enabled = autoCollectInput.checked;
+    autoCollectInput.checked = autoCollectView(state).enabled;
+    send({ type: 'AUTO_COLLECT', enabled });
+  });
   hideRegisteredInput.addEventListener('change', () => {
     hidePreferenceTouched = true; applyHideRegistered(hideRegisteredInput.checked); saveHideRegistered(state.hideRegistered);
   });

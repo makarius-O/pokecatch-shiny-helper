@@ -296,5 +296,6 @@ export async function createShinyPlanner() {
     const moved = command.entryFrom !== updated.entryFrom || command.entryUntil !== updated.entryUntil;
     return { ok: true, plan: updated, message: moved ? '整点核验通过，已更新重进窗口' : '整点核验通过，原目标与重进窗口仍有效' };
   }
-  return { plan, verify, revalidate };
+  const hasShinyDex = (save, id) => historicalShinyDexIds(save, model.ns.FORMS?.LIST, model.ns.UNOWN?.ids).has(Number(id));
+  return { plan, verify, revalidate, hasShinyDex };
 }

@@ -148,7 +148,7 @@ export function createAutoRouteController({ clock = Date.now, id = () => randomU
     } else if (info.status === 'dispatching') {
       if (state.status === 'armed' && fresh(ownedBridge(), command.trainerKey)) {
         if (state.receivedAt == null) state.receivedAt = clock();
-        finish('dispatching', '正在点击目标章节按钮');
+        finish('dispatching', '正在进入目标章节');
       }
     } else if (info.status === 'completed') {
       const verified = info.chapter === command.chapter && integer(info.entryN) &&

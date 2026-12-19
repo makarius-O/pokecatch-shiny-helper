@@ -1,4 +1,4 @@
-/* Read-only live observation. All navigation uses exact official DOM buttons. */
+/* Live observation, ordinary chapter entry, and dismissal of game popups. */
 (function () {
   'use strict';
   var CHANNEL = 'pclab-shiny-standalone-v1';
@@ -11,6 +11,7 @@
   var guardCache = { save: null, at: 0, value: null }, snapshotOwner = null;
   var lastCounterAt = 0, lastCounterKey = '', pollTimer = null, pollDue = null;
   var backgroundEnabled = false, lastActivityPulse = 0;
+  var dismissedCollectionModals = new WeakSet();
   var nativeFreeze = Object.freeze, restoreTimer = null, notice = null;
   function send(kind, fields) {
     window.postMessage(Object.assign({ channel: CHANNEL, kind: kind, clientId: clientId }, fields), location.origin);
@@ -71,7 +72,48 @@
   }
   function backgroundReady(save) {
     return ready(save) && !document.hidden && !(runtime.CatchUp && (runtime.CatchUp.busy || runtime.CatchUp.launching || runtime.CatchUp.held || runtime.CatchUp.pending)) &&
-      !document.querySelector('#modal-root.open, .sleep-fx') && !document.documentElement.classList.contains('sleeping');
+      !document.querySelector('#modal-root.open, .sleep-fx, .capture-sequence') && !document.documentElement.classList.contains('sleeping');
+  }
+  function dismissCollectionModal(request, save, at) {
+    if (!request || request.clientId !== clientId || request.trainerKey !== trainerKey(save) ||
+        request.sourceId !== sourceId() || !Number.isFinite(request.at) || at < request.at || at - request.at > 1500 ||
+        !hostConnectionLive || !ready(save) || document.hidden ||
+        runtime.CatchUp && (runtime.CatchUp.busy || runtime.CatchUp.launching) ||
+        document.querySelector('.sleep-fx, .capture-sequence') || document.documentElement.classList.contains('sleeping')) return;
+    var root = document.querySelector('#modal-root.open'), modal = root && root.querySelector(':scope > .modal');
+    if (!modal || dismissedCollectionModals.has(modal)) return;
+    var usable = function (button) {
+      return button && button.isConnected !== false && !button.disabled && !button.hidden &&
+        button.getAttribute('aria-disabled') !== 'true' && button.getClientRects().length;
+    };
+    var label = function (button) {
+      return String(button.textContent || button.getAttribute('aria-label') || '').trim().toLocaleLowerCase()
+        .replace(/\s+/g, ' ').replace(/[!！。.…]+$/g, '').trim();
+    };
+    var cancelLabel = /^(?:取消(?:操作)?|关闭|返回|稍后|暂不|不了|不|annuler|fermer|retour|plus tard|non|cancel|close|back|later|not now|no)$/;
+    var closeLabel = /^(?:关闭|fermer|close|×|✕|✖|x)$/;
+    var close = Array.from(modal.querySelectorAll('button.dc-x, button.modal-close, button[aria-label]'))
+      .find(function (button) { return usable(button) && (button.classList.contains('dc-x') ||
+        button.classList.contains('modal-close') || closeLabel.test(label(button))); });
+    var actions = Array.from(modal.querySelectorAll('.modal-actions > button')).filter(usable);
+    var cancel = actions.find(function (button) { return cancelLabel.test(label(button)); });
+    if (close || cancel) (close || cancel).click();
+    // The game's own backdrop handler dismisses ordinary modals without
+    // accepting their action. It also covers languages without a close label.
+    if (root.classList.contains('open') && root.contains(modal)) root.click();
+    if (root.classList.contains('open') && root.contains(modal)) {
+      // Mandatory save selection, purchases and destructive confirmations are
+      // not acknowledgements. Never turn "dismiss" into such a decision.
+      var ackLabel = /^(?:继续|确定|知道了|明白了|好的?|太棒了|完成|收到|continuer|compris|super|génial|légendaire|ok(?:ay)?|continue|got it|great|awesome|done)$/;
+      var passiveCeremony = modal.querySelector('.badge-get, .hof');
+      var decision = /(?:删除|销毁|购买|付款|支付|覆盖|替换|supprimer|détruire|acheter|payer|remplacer|delete|destroy|purchase|payment|overwrite|replace)/i.test(modal.textContent || '');
+      if (actions.length !== 1 || modal.querySelector('input, select, textarea') ||
+          modal.matches('.cl-modal, .up-modal, .tab-modal') ||
+          decision || !(ackLabel.test(label(actions[0])) || passiveCeremony)) return;
+      dismissedCollectionModals.add(modal);
+      actions[0].click();
+    } else dismissedCollectionModals.add(modal);
+    counter(at); snapshot(true);
   }
   function counter(at) {
     var save = state(), source = sourceId(), live = ready(save);
@@ -90,7 +132,7 @@
   }
   function result(command, status, extras) {
     send('result', Object.assign({ id: command.id, revision: command.revision || 0, trainerKey: command.trainerKey,
-      status: status, sourceId: sourceId(), execution: 'ui-buttons' }, extras));
+      status: status, sourceId: sourceId(), execution: 'chapter-api' }, extras));
   }
   function showNotice(message) {
     if (!document.body) return;
@@ -178,7 +220,7 @@
   function start(command) {
     cancelNavigation(); clearNotice(); plan = command;
     var token = { command: command, controller: new AbortController(), before: null }; navigation = token;
-    var navigator = ui.create({ document: document, getState: state, externalPolling: true }); token.navigator = navigator;
+    var navigator = ui.create({ document: document, getState: state, getRuntime: function () { return runtime; }, externalPolling: true }); token.navigator = navigator;
     navigator.run(command, {
       signal: token.controller.signal,
       check: function (finalAction) { return check(command, token, finalAction); },
@@ -193,8 +235,9 @@
       afterClick: function () {
         var after = state(), before = token.before;
         if (!before || after !== before.save || after.adv.chapter !== command.chapter || after.adv.node !== 0 ||
-            after.adv.battle || after.wildN !== before.entry || !Array.isArray(after.adv.nodes) || !after.adv.nodes.length) throw new Error('按钮跳图结果与方案不同');
-        // This is the click's synchronous state. No game API or state is changed.
+            after.adv.battle || after.wildN !== before.entry || !Array.isArray(after.adv.nodes) || !after.adv.nodes.length) throw new Error('章节跳转结果与方案不同');
+        // Capture the ordinary chapter API's synchronous result before the
+        // next game tick can advance the generated route.
         var at = Date.now(), text = JSON.stringify(after); navigation = null; verifying = { command: command, at: at };
         result(command, 'verify', { chapter: after.adv.chapter, entryN: before.entry, wildN: after.wildN, text: text });
         counter(at); snapshot(true, text, at);
@@ -202,7 +245,7 @@
     }).catch(function (error) {
       if (navigation !== token) return;
       if (error.code === 'PCLP_WAIT') { cancelNavigation(); suspendedPlan = command; }
-      else if (error.code !== 'PCLP_RECHECK') fail(command, error.message || '按钮跳图失败');
+      else if (error.code !== 'PCLP_RECHECK') fail(command, error.message || '章节跳转失败');
     });
     schedulePoll();
   }
@@ -277,6 +320,7 @@
       hostConnectionLive = !!(m.connection && m.connection.status === 'live');
       backgroundEnabled = !!(m.backgroundActivity && m.backgroundActivity.enabled === true && m.backgroundActivity.status === 'on');
       if (!backgroundEnabled) lastActivityPulse = 0;
+      dismissCollectionModal(m.collectionDismiss, save, lastContact);
       if (m.autoRoute && m.autoRoute.status === 'offline' && plan) fail(plan, '参谋台连接中断，请重选方案');
       if (!command) {
         if (m.connection && m.connection.status === 'waiting' && m.autoRoute && m.autoRoute.status === 'armed') {
@@ -301,7 +345,7 @@
     } else if (m.kind === 'verification' && verifying && m.id === verifying.command.id) {
       var completed = verifying.command; verifying = null;
       if (m.ok === true && m.aligned === true) {
-        result(completed, 'completed', { aligned: true, nodesVerified: true, message: m.message || '已点击章节按钮并核对闪光落点' });
+        result(completed, 'completed', { aligned: true, nodesVerified: true, message: m.message || '已进入目标章节并核对闪光落点' });
         snapshot(true);
       } else fail(completed, m.message || '新地图落点未对齐');
     }

@@ -1,4 +1,5 @@
 import { createAutoRouteController } from './auto-route.mjs';
+import { selectAutoTarget } from './auto-collect.mjs';
 import { guard, effectiveWildN, trainerKey } from './engine/route-context.mjs';
 import { createExecutionJournal, boundedHistory, executionSummary, executionLogExport, panelPosition as validPosition } from './execution-journal.mjs';
 import { createBackgroundActivity } from './background-activity.mjs';
@@ -64,6 +65,7 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
         installLock = { token, version: message.version, at: clock() };
         try {
           for (const session of sessions.values()) {
+            stopCollection(session, '正在安装插件更新，自动追踪已关闭');
             stopSourceCheck(session);
             if (session.controller.active()) { session.controller.cancel('正在安装插件更新，目标已停止'); observeRoute(session); }
             await activity.release(session.tabId, '正在安装插件更新，后台模式已停止');
@@ -126,6 +128,10 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       void activity.release(session.tabId, '游戏页面或脚本已变化，请重新开启后台保持活跃');
       stopSourceCheck(session); session.ready = false; session.payload = null; session.key = '';
       session.controller.cancel('游戏页面或脚本已变化，旧方案已取消');
+      if (session.autoCollect.enabled) {
+        session.autoCollect.resetRoute = true;
+        collectionStatus(session, 'waiting-link', '页面已变化，等待新计数后继续自动追踪');
+      }
       session.observedAt = 0; session.saveAt = 0; session.liveCounter = null;
       session.linkStatus = null; session.counterReceivedAt = 0;
     } else if (session.sourceCertificate && session.sourceCertificate.port !== port &&
@@ -286,7 +292,9 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       sourceGeneration: 0, sourceJob: null, compatibility: null, payload: null, key: '', timer: null,
       controller: createAutoRouteController({ clock }), verifications: new Map(), actionError: interrupted,
       actionTouched: false, actionResponses: new Map(), pendingActions: new Map(), routeEventKey: '',
-      pageVisible: null, backgroundReady: false, backgroundFailure: null, backgroundStatus: null, backgroundGeneration: 0 });
+      pageVisible: null, backgroundReady: false, backgroundFailure: null, backgroundStatus: null, backgroundGeneration: 0,
+      autoCollect: { enabled: false, status: 'off', message: '自动追踪已关闭', rounds: 0, owner: null,
+        current: null, excluded: new Set(), nextAttemptAt: 0, resetRoute: false } });
     return sessions.get(tabId);
   }
   const fresh = session => session.ready && session.save && clock() - session.observedAt >= 0 && clock() - session.observedAt <= 1500;
@@ -311,7 +319,7 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
   function state(session) {
     const connection = connectionView(session);
     return { type: 'STATE', payload: fresh(session) ? session.payload : null,
-      counter: counter(session), autoRoute: routeView(session, connection), connection, actionError: session.actionError,
+      counter: counter(session), autoRoute: routeView(session, connection), autoCollect: collectionView(session), connection, actionError: session.actionError,
       history, historyError, backgroundActivity: backgroundView(session), panelPosition, panelPositionReady,
       pluginUpdate: pluginUpdater.view(),
       compatibility: session.compatibility || { status: sourceBuiltIn(session.sourceId) ? 'built-in' : session.sourceId ? 'unknown' : 'waiting',
@@ -341,11 +349,14 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
     session.linkStatus = connection.status;
     session.controller.heartbeat({ clientId: session.clientId, trainerKey: trainerKey(session.save),
       ready: live, wildN: counts.wildN, effectiveWildN: counts.effectiveWildN });
+    advanceCollection(session);
     observeRoute(session);
     desktopNotices.observe({ tabId: session.tabId, connection, route: session.controller.view(),
       backgroundEnabled: activity.view(session.tabId).enabled === true });
     if (session.port) safePost(session.port, { kind: 'command', command: session.controller.command(session.clientId),
-      autoRoute: routeView(session, connection), connection, backgroundActivity: backgroundView(session) });
+      autoRoute: routeView(session, connection), connection, backgroundActivity: backgroundView(session),
+      collectionDismiss: session.autoCollect.enabled && live && snapshotFresh(session) && sourceAllowed(session)
+        ? { clientId: session.clientId, trainerKey: trainerKey(session.save), sourceId: session.sourceId, at: clock() } : null });
   }
   function planKey(save, now) {
     const adv = save.adv || {}, battle = adv.battle;
@@ -364,6 +375,129 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       return true;
     }
     return false;
+  }
+  function collectionView(session) {
+    const mode = session.autoCollect;
+    return { enabled: mode.enabled, status: mode.status, message: mode.message,
+      targetName: mode.current?.name || null, rounds: mode.rounds };
+  }
+  function collectionStatus(session, status, message) {
+    Object.assign(session.autoCollect, { status, message });
+  }
+  function stopCollection(session, message = '自动追踪已关闭') {
+    const mode = session.autoCollect;
+    if (mode.current?.commandId && session.controller.active()?.id === mode.current.commandId) {
+      session.controller.cancel(message); observeRoute(session);
+    }
+    mode.enabled = false; mode.current = null; mode.resetRoute = false;
+    mode.excluded.clear(); mode.nextAttemptAt = 0;
+    collectionStatus(session, 'off', message);
+  }
+  function retryCollection(session, message, block = true) {
+    const mode = session.autoCollect;
+    if (block && mode.current?.key) mode.excluded.add(mode.current.key);
+    while (mode.excluded.size > 256) mode.excluded.delete(mode.excluded.values().next().value);
+    mode.current = null; mode.resetRoute = false; mode.nextAttemptAt = clock() + 2000;
+    // A new snapshot must produce the next list, rather than reuse the consumed flash.
+    session.key = '';
+    collectionStatus(session, 'retrying', message);
+  }
+  function advanceCollection(session) {
+    const mode = session.autoCollect;
+    if (!mode.enabled || session.collectorBusy) return;
+    session.collectorBusy = true;
+    try {
+      if (session.save && mode.owner && trainerKey(session.save) !== mode.owner) {
+        stopCollection(session, '游戏账号已变化，自动追踪已关闭'); return;
+      }
+      if (installLock) { stopCollection(session, '正在安装插件更新，自动追踪已关闭'); return; }
+      if (!planner || typeof planner.hasShinyDex !== 'function' ||
+          !sourceAllowed(session) || connectionView(session).status !== 'live' || !snapshotFresh(session)) {
+        collectionStatus(session, 'waiting-link', '等待实时计数恢复后继续自动追踪'); return;
+      }
+      mode.owner ||= trainerKey(session.save);
+      const save = session.save, battle = save.adv?.battle;
+      let current = mode.current;
+      if (current && planner.hasShinyDex(save, current.id)) {
+        if (session.controller.active()?.id === current.commandId) session.controller.cancel('目标已入图鉴，准备下一轮');
+        ++mode.rounds;
+        record(session, 'completed', `${current.name}已入闪光图鉴，准备追踪下一个目标`,
+          { id: current.commandId, targetId: current.id, targetName: current.name, n: current.n, stage: 'dex-confirmed' });
+        mode.current = current = null; mode.resetRoute = false; mode.excluded.clear(); mode.nextAttemptAt = 0;
+        session.key = '';
+      }
+      const targetBattle = current && battle?.kind === 'wild' && Number(battle.wk) === current.n;
+      if (current && (targetBattle || battle?.enemies?.some(enemy => enemy.shiny))) {
+        collectionStatus(session, 'waiting-capture', `正在等待${current.name}的捕捉结果`); return;
+      }
+      if (session.backgroundReady !== true) {
+        collectionStatus(session, 'waiting-link', '等待游戏弹窗或离线结算结束后继续'); return;
+      }
+      // A normal capture is synchronous with the battle settlement. The raw
+      // counter alone cannot certify a catch while that battle is still active.
+      if (current && save.wildN > current.n) {
+        retryCollection(session, `${current.name}尚未入图鉴，正在按新计数重新选择`); return;
+      }
+      if (mode.resetRoute) {
+        mode.resetRoute = false; mode.current = current = null; mode.nextAttemptAt = 0; session.key = '';
+      }
+      const capture = save.adv?.capture;
+      if (capture?.on !== true || capture?.shiny !== true) {
+        if (current && session.controller.active()?.id === current.commandId) {
+          session.controller.cancel('游戏自动捕捉闪光已关闭，暂停追踪');
+          mode.resetRoute = true;
+        }
+        collectionStatus(session, 'waiting-settings', '请在游戏中开启自动捕捉和闪光捕捉'); return;
+      }
+      if (battle?.enemies?.some(enemy => enemy.shiny)) {
+        collectionStatus(session, 'waiting-capture', '先等待当前闪光的捕捉结果'); return;
+      }
+      if (current) {
+        const route = session.controller.view();
+        if (route.id !== current.commandId) { stopCollection(session, '目标已被手动修改，自动追踪已关闭'); return; }
+        if (['failed', 'missed', 'cancelled'].includes(route.status)) {
+          retryCollection(session, '上一方案未完成，正在重新选择可用目标'); return;
+        }
+        collectionStatus(session, route.status === 'completed' ? 'waiting-capture' : 'tracking',
+          route.status === 'completed' ? `已对齐${current.name}，等待遇敌和捕捉` : `正在追踪${current.name}，到点重进`);
+        return;
+      }
+      if ([...sessions.values()].some(row => row.sourceJob)) {
+        collectionStatus(session, 'waiting-link', '游戏逻辑正在检测，完成后继续自动追踪'); return;
+      }
+      if (clock() < mode.nextAttemptAt) return;
+      const active = session.controller.active();
+      if (active) { stopCollection(session, '已有手动目标，自动追踪已关闭'); return; }
+      const context = guard(save, clock()) + '|' + Math.floor(clock() / 3600000);
+      if (mode.excludedContext !== context) { mode.excluded.clear(); mode.excludedContext = context; }
+      for (const key of mode.excluded) {
+        try { if (JSON.parse(key)[2] < save.wildN) mode.excluded.delete(key); } catch { mode.excluded.delete(key); }
+      }
+      calculate(session, false, true);
+      // Re-scan immediately on a new counter/Dex/condition list, but avoid
+      // sorting an unchanged empty catalog four times per second.
+      if (mode.scanKey === session.key && mode.status === 'empty') return;
+      mode.scanKey = session.key;
+      const selection = selectAutoTarget(session.payload, { rawCursor: save.wildN,
+        entryCursor: effectiveWildN(save), excluded: mode.excluded });
+      if (!selection) { collectionStatus(session, 'empty', '暂无可捕捉的未入图鉴目标，等待新计数'); return; }
+      const { region, target, plan, key } = selection;
+      const cursor = plan.actualAligned ? effectiveWildN(save) : null;
+      const route = session.controller.arm({ ...plan, ...(cursor == null ? {} : { entryFrom: cursor, entryUntil: cursor }),
+        targetId: target.id, targetName: target.name, regionName: region.name,
+        guard: guard(save, clock()), sourceId: session.sourceId },
+      { trainerKey: mode.owner, clientId: session.clientId });
+      mode.current = { id: target.id, name: target.name, n: plan.n, key, commandId: route.id };
+      session.actionError = null; interrupted = null;
+      collectionStatus(session, route.status === 'completed' ? 'waiting-capture' : 'tracking',
+        route.status === 'completed' ? `已对齐${target.name}，等待遇敌和捕捉` : `正在追踪${target.name}，到点重进`);
+    } catch (error) {
+      if (mode.current) retryCollection(session, '自动追踪暂未完成，正在重新选择方案');
+      else {
+        mode.nextAttemptAt = clock() + 2000;
+        collectionStatus(session, 'error', '自动追踪等待重试：' + String(error?.message || error).slice(0, 160));
+      }
+    } finally { session.collectorBusy = false; }
   }
   function schedule(session) {
     if (session.timer != null) return;
@@ -475,7 +609,9 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
         ++session.backgroundGeneration;
         void activity.release(session.tabId, '游戏脚本来源已变化，后台模式已关闭');
         stopSourceCheck(session); session.sourceId = null; session.sourceUrl = null; session.ready = false;
-        session.payload = null; session.controller.cancel('游戏脚本来源不明确，旧方案已取消'); bridge(session); publish(session); return;
+        session.payload = null; session.controller.cancel('游戏脚本来源不明确，旧方案已取消');
+        if (session.autoCollect.enabled) session.autoCollect.resetRoute = true;
+        bridge(session); publish(session); return;
       }
       if (!sourceObservation(session, port, message)) return;
       restoreSourceCheck(session); bridge(session); publish(session); return;
@@ -558,11 +694,11 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       if (generation === positionGeneration) for (const current of sessions.values()) publish(current, true);
       return;
     }
-    if (!['ARM', 'CANCEL', 'REFRESH', 'BACKGROUND'].includes(action)) return;
+    if (!['ARM', 'CANCEL', 'REFRESH', 'BACKGROUND', 'AUTO_COLLECT'].includes(action)) return;
     const requestId = typeof message.requestId === 'string' && message.requestId.length <= 160 ? message.requestId : null;
     const prior = requestId && session.actionResponses.get(requestId);
     if (prior) { safePost(port, { ...prior, autoRoute: session.controller.view(),
-      actionError: session.actionError, history, historyError, backgroundActivity: backgroundView(session) }); return; }
+      actionError: session.actionError, history, historyError, backgroundActivity: backgroundView(session), autoCollect: collectionView(session) }); return; }
     const pending = requestId && session.pendingActions.get(requestId);
     if (pending) { pending.add(port); return; }
     const waitingPorts = new Set([port]);
@@ -571,7 +707,7 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
     function reply(ok, messageText) {
       const response = { type: 'ACTION_RESULT', requestId, action, ok, message: messageText,
         autoRoute: session.controller.view(), actionError: session.actionError, history, historyError,
-        backgroundActivity: backgroundView(session) };
+        backgroundActivity: backgroundView(session), autoCollect: collectionView(session) };
       if (requestId) {
         session.actionResponses.set(requestId, response);
         if (session.actionResponses.size > 50) session.actionResponses.delete(session.actionResponses.keys().next().value);
@@ -580,9 +716,28 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       for (const receiver of waitingPorts) safePost(receiver, response);
     }
     try {
-      if (installLock && (action === 'ARM' || action === 'BACKGROUND' && message.enabled === true))
+      if (installLock && (action === 'ARM' || ['BACKGROUND', 'AUTO_COLLECT'].includes(action) && message.enabled === true))
         throw new Error('插件正在安装更新，完成后请重新选择目标和开启后台模式');
-      if (action === 'CANCEL') { session.actionTouched = true; session.actionError = null; interrupted = null; session.controller.cancel(); schedule(session); }
+      if (action === 'ARM' || action === 'CANCEL') stopCollection(session, '已手动操作目标，自动追踪已关闭');
+      if (action === 'AUTO_COLLECT') {
+        if (typeof message.enabled !== 'boolean') throw new Error('自动追踪参数无效');
+        session.actionTouched = true; session.actionError = null; interrupted = null;
+        if (!message.enabled) stopCollection(session);
+        else if (!session.autoCollect.enabled) {
+          for (const other of sessions.values()) if (other !== session && other.autoCollect.enabled) {
+            stopCollection(other, '已在另一游戏页面开启自动追踪'); publish(other, true);
+          }
+          if (session.controller.active()) {
+            session.controller.cancel('已启用自动追踪，原手动目标已停止'); observeRoute(session);
+          }
+          Object.assign(session.autoCollect, { enabled: true, status: 'selecting', message: '正在按地区和列表顺序选择目标',
+            rounds: 0, owner: session.save ? trainerKey(session.save) : null, current: null,
+            nextAttemptAt: 0, resetRoute: false, scanKey: null, excludedContext: null });
+          session.autoCollect.excluded.clear();
+          session.key = '';
+        }
+        schedule(session);
+      } else if (action === 'CANCEL') { session.actionTouched = true; session.actionError = null; interrupted = null; session.controller.cancel(); schedule(session); }
       else if (action === 'ARM') {
         session.actionTouched = true;
         if ([...sessions.values()].some(row => row.sourceJob)) throw new Error('游戏逻辑正在检测，请完成后再设置目标');
@@ -625,7 +780,7 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
       } else if (action === 'REFRESH') calculate(session, true);
       bridge(session); publish(session);
       reply(true, action === 'ARM' ? '目标已登记，正在等待游戏页确认。' : action === 'CANCEL' ? '已取消目标。'
-        : action === 'BACKGROUND' ? backgroundView(session).message : '已重新计算。');
+        : action === 'BACKGROUND' ? backgroundView(session).message : action === 'AUTO_COLLECT' ? collectionView(session).message : '已重新计算。');
     } catch (error) {
       if (action === 'BACKGROUND' && backgroundGeneration != null && backgroundGeneration !== session.backgroundGeneration) {
         reply(false, '该后台操作已被更新的操作取代'); return;
