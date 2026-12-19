@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "寻闪助手",
-  "version": "1.0.26",
+  "version": "1.0.27",
   "description": "实时闪光预测、捕捉率与地区重进方案，优先显示捕捉判定通过的稀有目标。手动启用后，通过游戏页面按钮到点重进。",
   "minimum_chrome_version": "120",
   "permissions": [

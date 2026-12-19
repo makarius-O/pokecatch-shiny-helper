@@ -13,9 +13,9 @@
     return regions.find(region => region.key === state.regionKey) || regions.find(region => region.current)
       || regions.find(region => region.key === state.payload?.currentRegion?.key) || regions[0] || null;
   };
-  const targetsOf = (region, query = '') => {
+  const targetsOf = (region, query = '', hideRegistered = false) => {
     const needle = String(query).trim().toLocaleLowerCase();
-    return (region?.targets || []).filter(target => target.available !== false && (!needle
+    return (region?.targets || []).filter(target => target.available !== false && !(hideRegistered && target.shinyDexCaught === true) && (!needle
       || String(target.name || '').toLocaleLowerCase().includes(needle) || String(target.id) === needle.replace(/^#/, '')));
   };
   const boundsOf = plan => {
@@ -70,9 +70,9 @@
     if (!number(probability) || probability <= 0 || probability > 1 || (number(detail.p) && detail.p <= 0) || (form && number(form.p) && form.p <= 0)) return false;
     return plan.actualAligned === true || entryStatus(plan, entryCursor).actionable;
   };
-  const rankTargets = (region, query, entryCursor, rawCursor = entryCursor) => {
+  const rankTargets = (region, query, entryCursor, rawCursor = entryCursor, hideRegistered = false) => {
     const seen = new Set(), promoted = [], ordinary = [];
-    for (const target of targetsOf(region, query)) {
+    for (const target of targetsOf(region, query, hideRegistered)) {
       if (seen.has(String(target.id))) continue;
       seen.add(String(target.id));
       const best = target.plan || target.best || {};
@@ -262,7 +262,7 @@
       return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password && !url.port ? url.href : null;
     } catch { return null; }
   }
-  function pluginUpdateView(value, currentVersion = '1.0.26') {
+  function pluginUpdateView(value, currentVersion = '1.0.27') {
     const update = value || {}, status = ['unconfigured', 'idle', 'checking', 'latest', 'available', 'empty', 'error'].includes(update.status) ? update.status : 'idle';
     const current = String(update.currentVersion || currentVersion), latest = typeof update.latestVersion === 'string' ? update.latestVersion : '';
     const messages = { unconfigured: '尚未配置更新仓库', idle: '等待检查更新', checking: '正在检查更新…', latest: '已是最新正式版',
@@ -330,7 +330,7 @@
     <section class="panel" aria-label="寻闪助手"><header class="drag-handle" title="拖动标题可移动面板"><strong>寻闪助手</strong><div class="header-actions"><button type="button" data-action="position-reset" title="重置位置" aria-label="重置位置">归位</button><button type="button" data-action="refresh" title="重新计算" aria-label="重新计算">↻</button><button type="button" data-action="toggle" aria-label="收起寻闪助手">收起</button></div></header><div class="position-note" role="status" hidden></div>
     <div class="overview"><div class="status-row"><div class="connection" role="status"></div><div class="background-activity"><div class="background-row"><button type="button" class="background-toggle" data-action="background" aria-pressed="false" title="使用 Chrome 页面调试连接保持活跃；浏览器会显示正在调试提示，点击取消会关闭。">后台保持活跃 · 关</button><details class="background-help"><summary>说明</summary><p>先等显示“已启用”，再最小化。计数延迟或消息重连会暂停跳图，目标和保活会保留；恢复后重新核对窗口。执行结束或失败不关闭保活。手动关闭、刷新、离开页面或实际调试连接断开时才停止。Chrome 的“正在调试”提示中点“取消”也会关闭。电脑休眠时无法运行。</p></details></div><div class="background-status" role="status">最小化会停止跳图</div></div></div><div class="next-shiny"></div><div class="region-tabs" role="group" aria-label="选择地区"></div>
     <div class="compatibility"><button type="button" data-action="check-source">检测逻辑</button><span class="compatibility-note" role="status">等待识别游戏脚本</span></div></div>
-    <div class="search"><label for="shiny-species-search">筛选目标</label><input id="shiny-species-search" type="search" placeholder="输入宝可梦名称或编号" autocomplete="off"><span class="result-count"></span></div>
+    <div class="search"><label for="shiny-species-search">筛选目标</label><input id="shiny-species-search" type="search" placeholder="输入宝可梦名称或编号" autocomplete="off"><label class="dex-filter" title="隐藏闪光图鉴已登记的目标，不影响正在执行的目标。"><input id="shiny-hide-registered" type="checkbox">隐藏已入图鉴</label><span class="result-count"></span></div>
     <div class="target-list"><div class="empty">等待游戏连接…</div></div><footer class="execution"><div class="execution-current" aria-live="polite"></div><details class="execution-history"><summary>执行记录</summary><div class="history-tools"><button class="history-export" type="button" data-action="export-history">导出日志</button><span>仅含执行摘要</span></div><div class="history-export-note" role="status" hidden></div><div class="history-list"></div></details><details class="plugin-updates"><summary>版本与更新</summary><div class="update-content"></div></details></footer></section>`;
   shadow.append(surface);
   let mountObserver = null;
@@ -341,15 +341,17 @@
   };
   if (!mount()) { mountObserver = new MutationObserver(mount); mountObserver.observe(document, { childList: true }); }
   const refs = Object.fromEntries(['panel', 'launcher', 'launcher-state', 'drag-handle', 'position-note', 'connection', 'background-toggle', 'background-status', 'background-activity', 'next-shiny', 'region-tabs', 'target-list', 'result-count', 'execution', 'execution-current', 'execution-history', 'history-list', 'history-export', 'history-export-note', 'plugin-updates', 'update-content'].map(name => [name, shadow.querySelector(`.${name}`)]));
-  const search = shadow.querySelector('input');
-  let state = { payload: null, autoRoute: null, counter: null, regionKey: null, query: '', limit: 8,
+  const search = shadow.querySelector('#shiny-species-search'), hideRegisteredInput = shadow.querySelector('#shiny-hide-registered');
+  const HIDE_REGISTERED_KEY = 'shinyHideRegisteredV1';
+  let hidePreferenceTouched = false, hideWritesPending = 0, hideWriteChain = Promise.resolve();
+  let state = { payload: null, autoRoute: null, counter: null, regionKey: null, query: '', hideRegistered: false, limit: 8,
     open: true, connected: false, awaitingState: true, connection: { status: 'waiting' }, busy: false, status: 'connecting', message: '', opened: new Set(), pendingRequest: null,
     actionError: null, localActionError: null, backgroundActivity: { enabled: false, status: 'off' }, backgroundActionError: null,
     history: [], historyError: null };
   let port = null, reconnectTimer = null, actionTimer = null, destroyed = false, requestSequence = 0;
   let exportRequestId = null, exportTimer = null;
   let sourceRequestId = null, sourceTimer = null;
-  let currentVersion = '1.0.26';
+  let currentVersion = '1.0.27';
   try { currentVersion = chrome.runtime.getManifest?.().version || currentVersion; } catch { /* extension reload */ }
   let pluginUpdate = { status: 'idle', currentVersion }, updateContentKey = '';
   const exportUrls = new Map();
@@ -566,21 +568,21 @@
     if (launcherChanged) scheduleLayout();
   }
   function rememberTargetView(region, targets) {
-    priorityView = { region, query: state.query, limit: state.limit, raw: cursorOf(state), entry: entryCursorOf(state),
+    priorityView = { region, query: state.query, hideRegistered: state.hideRegistered, limit: state.limit, raw: cursorOf(state), entry: entryCursorOf(state),
       keys: targets.slice(0, state.limit).map(targetViewKey) };
   }
   function paintTargets(region) {
-    const targets = rankTargets(region, state.query, entryCursorOf(state), cursorOf(state));
+    const targets = rankTargets(region, state.query, entryCursorOf(state), cursorOf(state), state.hideRegistered);
     refs['result-count'].textContent = `${targets.length} 种`;
     refs['target-list'].innerHTML = region ? (targets.length ? targets.slice(0, state.limit).map(target => targetHtml(target, region, entryCursorOf(state), canAct(), state.opened)).join('')
         + (targets.length > state.limit ? `<button type="button" class="show-more" data-action="more">再显示 ${Math.min(8, targets.length - state.limit)} 种</button>` : '')
-        : `<div class="empty">${state.query ? '本地区下一闪没有匹配目标。试试其他地区。' : '当前暂无可用方案。'}</div>`) : '<div class="empty">等待游戏数据…</div>';
+        : `<div class="empty">${state.hideRegistered ? (state.query ? '没有匹配目标；已隐藏入图鉴精灵。可关闭开关查看。' : '已隐藏入图鉴精灵，当前没有可见方案。可关闭开关查看。') : state.query ? '本地区下一闪没有匹配目标。试试其他地区。' : '当前暂无可用方案。'}</div>`) : '<div class="empty">等待游戏数据…</div>';
     rememberTargetView(region, targets);
   }
   function syncPriorityCards(region) {
-    if (!region || !priorityView || priorityView.region !== region || priorityView.query !== state.query || priorityView.limit !== state.limit) return;
+    if (!region || !priorityView || priorityView.region !== region || priorityView.query !== state.query || priorityView.hideRegistered !== state.hideRegistered || priorityView.limit !== state.limit) return;
     if (priorityView.raw === cursorOf(state) && priorityView.entry === entryCursorOf(state)) return;
-    const targets = rankTargets(region, state.query, entryCursorOf(state), cursorOf(state));
+    const targets = rankTargets(region, state.query, entryCursorOf(state), cursorOf(state), state.hideRegistered);
     const visible = targets.slice(0, state.limit), keys = visible.map(targetViewKey);
     const previousKeys = priorityView.keys;
     rememberTargetView(region, targets);
@@ -637,13 +639,14 @@
     const payload = state.payload || {}, cursor = cursorOf(state), region = selectedRegion(state);
     refs.panel.hidden = !state.open;
     refs.launcher.setAttribute('aria-expanded', String(state.open));
+    hideRegisteredInput.checked = state.hideRegistered;
     if (!region) refs['next-shiny'].innerHTML = `<div class="step-label">01 下一闪</div><div class="empty">${esc(payload.error || state.message || '打开游戏后开始计算')}</div>`;
     else {
       const n = region.nextIndex, remaining = number(n) && number(cursor) ? n - cursor + 1 : region.remaining;
       const here = region.current ? payload.nextShiny?.nextHere : null;
       refs['next-shiny'].innerHTML = `<div class="next-summary"><div class="countdown"><span class="next-region">${esc(region.name || REGION_NAMES[region.key] || region.key)}下一闪</span><b class="countdown-value">${number(remaining) && remaining > 0 ? remaining : '—'}</b><span class="countdown-suffix">${number(remaining) && remaining > 0 ? '只野怪后' : '正在重算'}</span></div><div class="next-meta"><span>${number(n) ? `闪号 #${n}` : '闪号待计算'}</span>`
         + `<span class="next-note">${region.done ? '图鉴已齐' : '图鉴未齐'}${region.shinyMult > 1 ? ` · 星桃果 ×${esc(region.shinyMult)}` : ' · 无闪率树果'}</span></div></div>`
-        + (here?.species ? `<div class="here-species">当前路线${here.viaNodeTable ? '' : '预计'}：${esc(here.species)}${shinyDexHtml(here)}${here.forms?.length > 1 ? '（含进化形态）' : ''}</div>` : '');
+        + (here?.species ? state.hideRegistered && here.shinyDexCaught === true ? '<div class="here-species">当前路线下一闪已入图鉴（已隐藏）</div>' : `<div class="here-species">当前路线${here.viaNodeTable ? '' : '预计'}：${esc(here.species)}${shinyDexHtml(here)}${here.forms?.length > 1 ? '（含进化形态）' : ''}</div>` : '');
     }
     refs['region-tabs'].innerHTML = regionsOf(payload).map(r => {
       const remaining = number(r.nextIndex) && number(cursor) ? r.nextIndex - cursor + 1 : r.remaining;
@@ -708,6 +711,39 @@
     if (event.target.open) state.opened.add(key); else state.opened.delete(key);
   }, true);
   search.addEventListener('input', () => { state.query = search.value; state.limit = 8; refs['target-list'].scrollTop = 0; paint(); });
+  function applyHideRegistered(value) {
+    if (destroyed || state.hideRegistered === value) return;
+    state.hideRegistered = value; state.limit = 8; refs['target-list'].scrollTop = 0; paint();
+  }
+  function saveHideRegistered(value) {
+    if (!chrome.storage?.local?.set) return;
+    hideWritesPending++;
+    hideWriteChain = hideWriteChain.then(() => new Promise(resolve => {
+      const done = failed => {
+        hideWritesPending--;
+        hideRegisteredInput.closest('label').title = failed ? '筛选设置未保存，本次仍然有效。' : '隐藏闪光图鉴已登记的目标，不影响正在执行的目标。';
+        resolve();
+      };
+      try { chrome.storage.local.set({ [HIDE_REGISTERED_KEY]: value }, () => done(!!chrome.runtime.lastError)); }
+      catch { done(true); }
+    }));
+  }
+  hideRegisteredInput.addEventListener('change', () => {
+    hidePreferenceTouched = true; applyHideRegistered(hideRegisteredInput.checked); saveHideRegistered(state.hideRegistered);
+  });
+  const onHidePreferenceChanged = (changes, areaName) => {
+    if (destroyed || areaName !== 'local' || hideWritesPending || !Object.hasOwn(changes, HIDE_REGISTERED_KEY)) return;
+    const value = changes[HIDE_REGISTERED_KEY]?.newValue;
+    if (typeof value !== 'boolean') return;
+    hidePreferenceTouched = true; applyHideRegistered(value);
+  };
+  try {
+    chrome.storage?.onChanged?.addListener(onHidePreferenceChanged);
+    chrome.storage?.local?.get(HIDE_REGISTERED_KEY, result => {
+      if (chrome.runtime.lastError || destroyed || hidePreferenceTouched || typeof result?.[HIDE_REGISTERED_KEY] !== 'boolean') return;
+      applyHideRegistered(result[HIDE_REGISTERED_KEY]);
+    });
+  } catch { /* Storage is optional; the current page's switch keeps working. */ }
   ['click', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mousemove', 'mouseup', 'keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend'].forEach(type => shadow.addEventListener(type, event => event.stopPropagation()));
   shadow.addEventListener('wheel', event => event.stopPropagation(), { passive: true });
   chrome.runtime.onMessage.addListener(message => { if (message?.type === 'TOGGLE_PANEL') { state.open = !state.open; layoutLock = null; paint(); } });
@@ -776,6 +812,6 @@
   const freshnessTimer = setInterval(paintConnection, 500);
   window.addEventListener('resize', () => { if (dragging) finishDrag(true); layoutLock = null; scheduleLayout(); });
   if (typeof ResizeObserver !== 'undefined') { launcherObserver = new ResizeObserver(scheduleLayout); launcherObserver.observe(refs.launcher); }
-  window.addEventListener('pagehide', () => { destroyed = true; clearInterval(freshnessTimer); clearTimeout(reconnectTimer); clearTimeout(actionTimer); clearTimeout(exportTimer); clearTimeout(sourceTimer); sourceRequestId = null; exportRequestId = null; for (const [url, timer] of exportUrls) { clearTimeout(timer); URL.revokeObjectURL(url); } exportUrls.clear(); mountObserver?.disconnect(); launcherObserver?.disconnect(); if (layoutFrame != null) window.cancelAnimationFrame?.(layoutFrame); port?.disconnect(); }, { once: true });
+  window.addEventListener('pagehide', () => { destroyed = true; try { chrome.storage?.onChanged?.removeListener(onHidePreferenceChanged); } catch {} clearInterval(freshnessTimer); clearTimeout(reconnectTimer); clearTimeout(actionTimer); clearTimeout(exportTimer); clearTimeout(sourceTimer); sourceRequestId = null; exportRequestId = null; for (const [url, timer] of exportUrls) { clearTimeout(timer); URL.revokeObjectURL(url); } exportUrls.clear(); mountObserver?.disconnect(); launcherObserver?.disconnect(); if (layoutFrame != null) window.cancelAnimationFrame?.(layoutFrame); port?.disconnect(); }, { once: true });
   paint(); connect();
 })();

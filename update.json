@@ -1,13 +1,13 @@
 {
-  "version": "1.0.26",
-  "tag": "v1.0.26",
-  "zipPath": "releases/pokecatch-shiny-helper-v1.0.26.zip",
-  "zipName": "pokecatch-shiny-helper-v1.0.26.zip",
-  "sha256": "dc7a89659c8b423f621e37f9f4adfbd77d1ed10b02bf066302ae00595c7c82d4",
-  "releasedAt": "2026-12-19T01:27:22.615Z",
+  "version": "1.0.27",
+  "tag": "v1.0.27",
+  "zipPath": "releases/pokecatch-shiny-helper-v1.0.27.zip",
+  "zipName": "pokecatch-shiny-helper-v1.0.27.zip",
+  "sha256": "80d3bacef29fafd18e7aeb85b59a0ba90ff3ddaa8bba5f2b3c303dd967194c5d",
+  "releasedAt": "2026-12-19T01:53:24.889Z",
   "changelog": [
-    "修复卡洛斯界面配色变化引起的游戏构建核验误拦。",
-    "核验范围收窄为闪光、捕捉率、路线、地图、种族及必要依赖，排除无关结算和界面配置。",
-    "同步当前游戏0.6.27、app.2c1dc664ea.js与新的核验基线。"
+    "新增“隐藏已入图鉴”开关，默认关闭，可隐藏已收录闪光的候选与搜索结果。",
+    "筛选设置保存在扩展本地，切换地区和刷新后继续生效。",
+    "沿用历史闪光图鉴口径，不按仓库库存或仅见过判断；不改变已设置目标。"
   ]
 }
