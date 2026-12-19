@@ -1,14 +1,13 @@
 {
-  "version": "1.0.25",
-  "tag": "v1.0.25",
-  "zipPath": "releases/pokecatch-shiny-helper-v1.0.25.zip",
-  "zipName": "pokecatch-shiny-helper-v1.0.25.zip",
-  "sha256": "21dd8c77fa072b6ff6b79fdb0233ee759937a48d8a28384a58decf34eb92265a",
-  "releasedAt": "2026-12-18T15:01:44.341Z",
+  "version": "1.0.26",
+  "tag": "v1.0.26",
+  "zipPath": "releases/pokecatch-shiny-helper-v1.0.26.zip",
+  "zipName": "pokecatch-shiny-helper-v1.0.26.zip",
+  "sha256": "dc7a89659c8b423f621e37f9f4adfbd77d1ed10b02bf066302ae00595c7c82d4",
+  "releasedAt": "2026-12-19T01:27:22.615Z",
   "changelog": [
-    "新增版本检查与一键更新，复用“蛛”的16个镜像源自动择优下载。",
-    "选择并记住当前插件目录，SHA-256和ZIP校验后覆盖，完成后自动重载并刷新游戏。",
-    "保留手动ZIP下载安装，更新安装会停止当前目标和后台模式。",
-    "包含闪光历史图鉴标记及紧凑界面，适配游戏0.6.26。"
+    "修复卡洛斯界面配色变化引起的游戏构建核验误拦。",
+    "核验范围收窄为闪光、捕捉率、路线、地图、种族及必要依赖，排除无关结算和界面配置。",
+    "同步当前游戏0.6.27、app.2c1dc664ea.js与新的核验基线。"
   ]
 }

@@ -1,6 +1,7 @@
 /** Conservative build compatibility: parse text only; never evaluates downloaded code. */
 import {parse} from './vendor/acorn.mjs';
-export const VERIFIER_ALGORITHM='model-api-v1';
+import {createSpeciesProjection} from './verifier-species.mjs';
+export const VERIFIER_ALGORITHM='model-api-v2';
 const OFFICIAL_HOSTS=['pokecatch-online.app','pokecatch-online.pages.dev','pokecatch-online.netlify.app'];
 const OMIT=new Set(['start','end','loc','range','raw','shorthand']);
 const FN=new Set(['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression']);
@@ -292,9 +293,135 @@ function modelProjection(ast,scopes){
   let next=0;const ids=new Map();walk(protectedAst,(node,parent,key)=>{if(node.type==='Identifier'&&!scopes.isProperty(node,parent,key)){const b=scopes.binding(node);if(b){if(!ids.has(b))ids.set(b,'binding-'+next++);b.id=ids.get(b);}}});
   return {ast:protectedAst,selectedNodes,moduleNames:[...units.keys()].sort(),initializerCount:initializers.length,externalBindingCount:needed.length,bindingCount:ids.size};
 }
-const API_ROOTS={Game:['S','DEX','fixedRoll','nextWild','shinyRate','buff','buffMult','capFor','familyOf','tierIndex','tierOf','isDup','overRoom','ownsHere','fitsFamily','hasRoom'],Adventure:['buildChapter','setChapter','catchProb','catchCtx','tryCapture'],STORY:['regionOf','chaptersOf','routeBand','levelAt','regionUnlocked','lowTide','CHAPTERS','REGIONS','MEW_CHANCE','TOWNS'],FORMS:['baseOf','vivillonHere','femaleHere'],DAYTIME:['phase','season','indexAt','indoorNode'],WEATHER:['current'],Roaming:['free']};
+const API_ROOTS={Game:['S','DEX','fixedRoll','nextWild','shinyRate','buff','buffMult','capFor','familyOf','tierIndex','tierOf','makeMon'],Adventure:['buildChapter','setChapter','catchProb','catchCtx','tryCapture'],STORY:['regionOf','chaptersOf','routeBand','levelAt','regionUnlocked','lowTide','CHAPTERS','REGIONS','MEW_CHANCE','TOWNS'],FORMS:['baseOf','vivillonHere','femaleHere'],DAYTIME:['phase','season','indexAt','indoorNode'],WEATHER:['current'],Roaming:['free']};
 const ENCOUNTER_HOOK_SHAPES=['9d2afcab38c34ca5cdeeb02aa1da6205ca2d981a07b39de6bec67033ba78aa3a','a0ed026dffc36065749a8bed2c8519be99587c7adea055385ce94bc060bfcd0d','1f6334d448034eeed4c95390c3ba62a28825ce2a257fff516a3479a9eda847c7','328c0c9e728395575bc7384f2a80932b72ea325a95b3e17c61b85fbe5087eee4','dc643c6cab77ce914bb4c758fed061ead820bfa7d305642e641f2e596cf1d424','6d5d695b518ea6f224d268e675c3fc9a4d74556e0a383e9a255f7e7f3bea37a3','cd2dd55e6eb1221a0213f1a0cf5b750c55db7c6db646900dceccdb30b24a4939'];
 function hookShape(n,parent=null,key=null,ids=new Map()){if(Array.isArray(n))return n.map(v=>hookShape(v,parent,key,ids));if(!n||typeof n!=='object')return n;if(n.type==='Identifier'){const property=parent&&((parent.type==='MemberExpression'&&key==='property'&&!parent.computed)||(['Property','MethodDefinition','PropertyDefinition'].includes(parent.type)&&key==='key'&&!parent.computed&&!parent.shorthand));if(property)return{type:'PropertyName',name:n.name};if(!ids.has(n.name))ids.set(n.name,ids.size);return{type:'Identifier',id:ids.get(n.name)};}const out={};for(const[k,v]of Object.entries(n))if(!['start','end','loc','raw'].includes(k))out[k]=hookShape(v,n,k,ids);return out;}
+/** Reviewed verifier fragment. Copies structural wrappers, reuses identifier
+ * nodes so the verifier's original lexical-binding table stays authoritative.
+ * This is an AST projection only; it is never executed as game code.
+ */
+function wildEntryProjection(fn, { scopes, paths, walk, fail }) {
+  const reject = message => fail('UNSUPPORTED_WILD_ENTRY', message);
+  if (fn?.body?.type !== 'BlockStatement') reject('野遇入口不是已审函数体');
+  const branchIsWild = statement => {
+    const test = statement?.test;
+    if (statement?.type !== 'IfStatement' || test?.type !== 'BinaryExpression' || !['===', '=='].includes(test.operator)) return false;
+    const member = node => node?.type === 'MemberExpression' && !node.computed && node.property.name === 'type';
+    const wild = node => node?.type === 'Literal' && node.value === 'wild';
+    return member(test.left) && wild(test.right) || member(test.right) && wild(test.left);
+  };
+  const candidates = [];
+  fn.body.body.forEach((statement, index) => {
+    for (let branch = statement; branch?.type === 'IfStatement'; branch = branch.alternate) {
+      if (branchIsWild(branch)) candidates.push({ index, branch });
+    }
+  });
+  if (candidates.length !== 1) reject('无法唯一定位普通野遇分支');
+  const { index, branch } = candidates[0];
+  if (branch.consequent.type !== 'BlockStatement') reject('野遇分支结构变化');
+  const isWildRoll = node => node.type === 'CallExpression' && node.arguments[0]?.type === 'Literal' && node.arguments[0].value === 'wild'
+    && [...paths(node.callee)].some(encoded => { const path = JSON.parse(encoded); return path.length === 2 && path[0] === 'Game' && path[1] === 'fixedRoll'; });
+  const rolls = [];
+  walk(branch.consequent, node => { if (isWildRoll(node)) rolls.push(node); });
+  if (rolls.length !== 1) reject('闪光野遇骰消费者结构变化');
+  const roll = rolls[0], body = branch.consequent.body;
+  let statementIndex = -1, declarationIndex = -1;
+  body.forEach((statement, i) => {
+    if (statement.type !== 'VariableDeclaration') return;
+    statement.declarations.forEach((declaration, j) => {
+      let found = false; walk(declaration.init, node => { if (node === roll) found = true; });
+      if (found) { statementIndex = i; declarationIndex = j; }
+    });
+  });
+  if (statementIndex < 0 || declarationIndex < 0) reject('闪光结果不在已审声明边界');
+  // Keep the actual chance expression, comparison, fixed-roll index and all
+  // preceding wildsp consumers. The next declarator constructs battle HP.
+  const chance = body[statementIndex].declarations[declarationIndex];
+  if (chance.id.type !== 'Identifier') reject('闪光结果绑定结构变化');
+  const terminates = node => node?.type === 'ReturnStatement'
+    || node?.type === 'BlockStatement' && terminates(node.body.at(-1))
+    || node?.type === 'IfStatement' && node.alternate && terminates(node.consequent) && terminates(node.alternate);
+  const guardOnly = statement => statement.type === 'IfStatement' && !statement.alternate && terminates(statement.consequent)
+    ? { ...statement, consequent: { type: 'BlockStatement', body: [{ type: 'ReturnStatement', argument: null }] } } : statement;
+  const wildStatements = body.slice(0, statementIndex).map(guardOnly);
+  wildStatements.push({ ...body[statementIndex], declarations: body[statementIndex].declarations.slice(0, declarationIndex + 2) });
+  const projectedWild = { ...branch, alternate: null, consequent: { ...branch.consequent, body: wildStatements } };
+  let prefix = fn.body.body.slice(0, index).map(guardOnly);
+  // Remove only unused side-effect-free prelude declarations (the battle-edge
+  // display value and event output array). Never prune calls/RNG assignments.
+  const references = new Set();
+  for (const statement of [...prefix, projectedWild]) walk(statement, (node, parent, key) => {
+    if (node.type === 'Identifier' && !scopes.declarations.has(node) && !scopes.isProperty(node, parent, key)) {
+      const binding = scopes.binding(node); if (binding) references.add(binding);
+    }
+  });
+  const safeUnused = declaration => {
+    if (declaration.id.type !== 'Identifier' || references.has(scopes.binding(declaration.id))) return false;
+    let effect = false;
+    walk(declaration.init, node => { if (['CallExpression', 'NewExpression', 'AssignmentExpression', 'UpdateExpression', 'AwaitExpression', 'YieldExpression', 'TaggedTemplateExpression'].includes(node.type)) effect = true; });
+    return !effect;
+  };
+  prefix = prefix.flatMap(statement => {
+    if (statement.type !== 'VariableDeclaration') return [statement];
+    const declarations = statement.declarations.filter(declaration => !safeUnused(declaration));
+    return declarations.length ? [{ ...statement, declarations }] : [];
+  });
+  return { ...fn, body: { ...fn.body, body: [...prefix, projectedWild] } };
+}
+
+/** Keep the final identity/shiny constructor, excluding battle HP and notices. */
+function wildMonsterProjection(fn, { scopes, paths, walk, fail }) {
+  const reject = message => fail('UNSUPPORTED_WILD_MONSTER', message);
+  const statements = fn?.body?.body;
+  if (statements?.length !== 2 || statements[0].type !== 'VariableDeclaration' || statements[0].declarations.length !== 1
+      || statements[1].type !== 'ReturnStatement' || statements[1].argument?.type !== 'SequenceExpression') reject('野遇个体构造结构变化');
+  const declaration = statements[0].declarations[0], call = declaration.init;
+  const api = (node, wanted) => [...paths(node)].some(encoded => JSON.stringify(JSON.parse(encoded)) === JSON.stringify(wanted));
+  if (declaration.id.type !== 'Identifier' || call?.type !== 'CallExpression' || !api(call.callee, ['Game','makeMon'])) reject('野遇个体构造入口变化');
+  const monster = scopes.binding(declaration.id);
+  const pureRead = node => {
+    let effect = false;
+    walk(node, n => {
+      if (n.type === 'CallExpression') {
+        const input = [...paths(n)].some(encoded => { const path = JSON.parse(encoded); return path[0] === 'Game' && path[1] === 'S' || path[0] === 'Adventure' && path[1] === 'state'; });
+        if (!input) effect = true;
+      } else if (['NewExpression','AssignmentExpression','UpdateExpression','AwaitExpression','YieldExpression','TaggedTemplateExpression'].includes(n.type)) effect = true;
+    });
+    return !effect;
+  };
+  const metadataWrite = node => {
+    if (node?.type !== 'AssignmentExpression' || node.operator !== '=' || node.left.type !== 'MemberExpression') return false;
+    const target = node.left;
+    if (!target.computed && ['foe','hp','veiled'].includes(target.property.name) && target.object.type === 'Identifier' && scopes.binding(target.object) === monster) return true;
+    return [...paths(target)].some(encoded => { const path = JSON.parse(encoded); return path[0] === 'Game' && path[1] === 'S' && ['seen','seenShiny'].includes(path[2]); });
+  };
+  const isMonster = node => node?.type === 'Identifier' && scopes.binding(node) === monster;
+  function strip(node) {
+    if (metadataWrite(node) || node?.type === 'CallExpression' && api(node.callee, ['Events','markMet']) && node.arguments.every(pureRead)) return null;
+    if (node?.type === 'SequenceExpression') {
+      const expressions = node.expressions.map(strip).filter(Boolean);
+      return expressions.length > 1 ? {...node,expressions} : expressions[0] || null;
+    }
+    if (node?.type === 'LogicalExpression') {
+      const right = strip(node.right);
+      return right ? {...node,right} : pureRead(node.left) ? null : node.left;
+    }
+    if (node?.type === 'ConditionalExpression') {
+      const consequent = strip(node.consequent), alternate = strip(node.alternate);
+      if (!consequent || !alternate) reject('野遇个体条件返回结构变化');
+      if (isMonster(consequent) && isMonster(alternate) && pureRead(node.test)) return consequent;
+      return {...node,consequent,alternate};
+    }
+    return node;
+  }
+  const returnsMonster = node => isMonster(node)
+    || node?.type === 'SequenceExpression' && returnsMonster(node.expressions.at(-1))
+    || node?.type === 'ConditionalExpression' && returnsMonster(node.consequent) && returnsMonster(node.alternate);
+  const argument = strip(statements[1].argument);
+  if (!returnsMonster(argument)) reject('野遇个体返回身份变化');
+  return {...fn,body:{...fn.body,body:[statements[0],{...statements[1],argument}]}};
+}
+
 async function apiProjection(ast,scopes){
   const parents=new WeakMap(),declarations=new Map(),assignments=[],aliasSources=[];walk(ast,(node,parent)=>{if(parent)parents.set(node,parent);if(node.type==='Identifier'&&scopes.declarations.has(node))declarations.set(scopes.declarations.get(node),node);if(node.type==='AssignmentExpression')assignments.push(node);if(node.type==='VariableDeclarator'&&node.init)aliasSources.push([node.id,node.init]);if(node.type==='AssignmentExpression'&&node.operator==='='&&node.left.type==='Identifier')aliasSources.push([node.left,node.right]);});
   const app=one(assignments.filter(n=>member(n.left,'App')&&n.left.object.type==='Identifier'&&n.right.type==='ObjectExpression'),'游戏模块入口'),namespace=scopes.binding(app.left.object);if(!namespace)fail('UNSUPPORTED_LAYOUT','游戏模块入口无法绑定');
@@ -315,17 +442,107 @@ async function apiProjection(ast,scopes){
   const moduleProperty=(name,field)=>propertyAt(modules.get(name)?.value,field);
   const stateGetter=moduleProperty('Game','S');if(stateGetter?.kind==='get')walk(stateGetter.value,n=>{if(n.type==='ReturnStatement'&&n.argument?.type==='Identifier'){const b=scopes.binding(n.argument);if(b)stateCells.add(b);}});
   const setter=moduleProperty('Game','setClock');if(setter)walk(setter.value,n=>{if(n.type==='AssignmentExpression'&&n.left.type==='Identifier'){const b=scopes.binding(n.left);if(b)stateCells.add(b);}});
-  function addUnit(type,label,node){if(!node||seenNodes.has(node))return;seenNodes.add(node);entries.push({type,label,body:node});walk(node,n=>{selectedNodes.add(n);if(n.type==='Identifier'&&scopes.declarations.has(n))local.add(scopes.declarations.get(n));});pending.push(node);}
-  function addData(name){if(selectedData.has(name))return;const m=modules.get(name);if(!m)fail('MISSING_MODEL_MODULE','缺少规则表：'+name);selectedData.add(name);selectedModules.add(name);addUnit('ProtectedRuleData',name,m.assignment.right);}
+  const functionProjections=new Map(),speciesProjection=createSpeciesProjection({ast,scopes,paths,prop,moduleProperty});
+  function addUnit(type,label,node){const original=node;if(!original||seenNodes.has(original))return;node=speciesProjection.project(functionProjections.get(original)||original);seenNodes.add(original);if(!node||seenNodes.has(node))return;seenNodes.add(node);entries.push({type,label,body:node});walk(node,n=>{selectedNodes.add(n);if(n.type==='Identifier'&&scopes.declarations.has(n))local.add(scopes.declarations.get(n));});pending.push(node);}
+  function addData(name){if(selectedData.has(name))return;const m=modules.get(name);if(!m)fail('MISSING_MODEL_MODULE','缺少规则表：'+name);selectedData.add(name);selectedModules.add(name);addUnit('ProtectedRuleData',name,name==='POKEDEX'?speciesProjection.projectData(m.assignment.right):m.assignment.right);}
+  function regionRuleProjection(node){
+    if(node?.type!=='Property'||node.value?.type!=='ArrayExpression')return node;
+    // Only direct REGION record palette literals are presentation data. Keep
+    // every gameplay field and any dynamic/unrecognised palette expression.
+    // Clone the projection wrappers; original AST nodes remain intact for
+    // scope binding and dependency/write analysis.
+    const elements=node.value.elements.map(record=>record?.type==='ObjectExpression'?{...record,properties:record.properties.filter(p=>!(p.type==='Property'&&!p.computed&&!p.method&&p.kind==='init'&&['color','home'].includes(key(p))&&p.value?.type==='Literal'&&typeof p.value.value==='string'&&/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(p.value.value)))}:record);
+    return{...node,value:{...node.value,elements}};
+  }
+  function apiCall(node,name,field){return node?.type==='CallExpression'&&[...paths(node.callee)].some(path=>{const p=JSON.parse(path);return p[0]===name&&p[1]===field;});}
+  function containsCall(node,name,field){let found=false;walk(node,n=>{if(apiCall(n,name,field))found=true;});return found;}
+  function apiFunction(name,field){const value=moduleProperty(name,field)?.value;return value?.type==='Identifier'?scopes.binding(value)?.definition:value;}
+  function cloneRewrite(node,rewrite){
+    if(!node?.type)return node;const changed=rewrite(node);if(changed!==node)return changed;
+    let out=node;for(const[k,v]of Object.entries(node)){
+      if(Array.isArray(v)){const next=v.map(n=>n?.type?cloneRewrite(n,rewrite):n);if(next.some((n,i)=>n!==v[i]))out={...out,[k]:next};}
+      else if(v?.type){const next=cloneRewrite(v,rewrite);if(next!==v)out={...out,[k]:next};}
+    }return out;
+  }
+  function captureRuleProjection(fn){
+    if(!FN.has(fn?.type)||fn.body?.type!=='BlockStatement'||scopes.observedFunctions.has(fn))return fn;
+    const body=fn.body.body;let resultBinding=null,successBinding=null,resultStatement=-1,hasDice=false;
+    body.forEach((statement,index)=>walk(statement,n=>{
+      if(n.type==='Literal'&&n.value==='wildcatch')hasDice=true;
+      if(n.type==='VariableDeclarator'&&n.id.type==='Identifier'&&n.init?.type==='ObjectExpression'&&['success','prob','shakes'].every(k=>propertyAt(n.init,k))){resultBinding=scopes.binding(n.id);resultStatement=index;const success=propertyAt(n.init,'success').value;if(success.type==='Identifier')successBinding=scopes.binding(success);}
+    }));
+    if(!hasDice||!resultBinding)return fn;
+    const projected=body.map((statement,index)=>{
+      if(statement.type!=='IfStatement'||statement.alternate||statement.consequent?.type!=='BlockStatement'||!containsCall(statement.consequent,'Game','receive'))return statement;
+      const statements=statement.consequent.body;
+      // A duplicate is already a certain capture; registering its candy/XP is
+      // an output effect, not part of the decision or capture dice.
+      if(statements.length===2&&statements[0].type==='VariableDeclaration'&&statements[0].declarations.length===1&&apiCall(statements[0].declarations[0].init,'Game','receive')&&statements[1].type==='ReturnStatement'){
+        const argument=statements[1].argument,last=argument?.type==='SequenceExpression'?argument.expressions.at(-1):argument;
+        const success=last?.type==='ObjectExpression'&&propertyAt(last,'success')?.value;
+        const definitelyCaught=success?.type==='Literal'&&success.value===true||success?.type==='UnaryExpression'&&success.operator==='!'&&success.argument.type==='Literal'&&success.argument.value===0;
+        if(last?.type==='ObjectExpression'&&definitelyCaught&&propertyAt(last,'prob')?.value?.value===1){
+          const result={...last,properties:last.properties.filter(p=>key(p)!=='candy')};
+          const oldBinding=scopes.binding(statements[0].declarations[0].id);let usesOutput=false;walk(result,n=>{if(n.type==='Identifier'&&scopes.binding(n)===oldBinding)usesOutput=true;});
+          if(!usesOutput)return{...statement,consequent:{...statement.consequent,body:[{...statements[1],argument:result}]}};
+        }
+        return statement;
+      }
+      // Only the success branch after constructing the dice result is an
+      // output boundary; earlier branches may still alter the probability.
+      if(index<=resultStatement||statement.test.type!=='Identifier'||scopes.binding(statement.test)!==successBinding)return statement;
+      // Preserve any future code that can rewrite the capture result itself.
+      let changesOutcome=false;walk(statement.consequent,(n,parent)=>{
+        if(n.type==='Identifier'&&scopes.binding(n)===resultBinding){
+          if(parent?.type!=='MemberExpression'||parent.object!==n||!['isNew','candy','inTeam','where','ch'].includes(prop(parent)))changesOutcome=true;
+        }
+        if(n.type==='ReturnStatement'||n.type==='ThrowStatement')changesOutcome=true;
+      });
+      return changesOutcome?statement:{...statement,consequent:{type:'PostCaptureRegistrationEffects'}};
+    });
+    const context=apiFunction('Adventure','catchCtx');let kernelStart=-1;
+    body.forEach((statement,index)=>{if(statement.type==='VariableDeclaration')walk(statement,n=>{if(n.type==='CallExpression'&&n.callee.type==='Identifier'&&scopes.binding(n.callee)?.definition===context)kernelStart=index;});});
+    if(kernelStart<0||kernelStart>resultStatement)fail('UNSUPPORTED_CAPTURE_KERNEL','无法定位捕捉概率与固定骰边界');
+    // Whether a captured duplicate is kept is not used by the planner. Protect
+    // the probability, dice and result, independently of inventory admission.
+    return{...fn,body:{...fn.body,body:projected.slice(kernelStart)}};
+  }
+  function chapterEntryProjection(fn){
+    const ensure=apiFunction('Adventure','ensure');
+    if(!FN.has(fn?.type)||!ensure||scopes.observedFunctions.has(fn))return fn;
+    const outputCall=n=>apiCall(n,'Game','healTeam')||apiCall(n,'Game','save');
+    return cloneRewrite(fn,n=>{
+      if(n.type==='CallExpression'&&n.callee.type==='Identifier'&&scopes.binding(n.callee)?.definition===ensure&&n.arguments.length===0)return{type:'InputAdventureState'};
+      if(n.type==='SequenceExpression'&&n.expressions.some(outputCall))return{...n,expressions:n.expressions.filter(x=>!outputCall(x)).map(x=>cloneRewrite(x,y=>y))};
+      return n;
+    });
+  }
+  function monsterIdentityProjection(fn){
+    if(!FN.has(fn?.type)||fn.body?.type!=='BlockStatement'||scopes.observedFunctions.has(fn))return fn;
+    const returns=fn.body.body.filter(n=>n.type==='ReturnStatement');if(returns.length!==1)return fn;
+    const result=returns[0],object=result.argument;
+    if(object?.type!=='ObjectExpression'||object.properties.some(p=>p.type!=='Property'||p.computed||!['uid','id','level','xp','caughtAt','shiny'].includes(key(p)))||!['id','level','shiny'].every(k=>propertyAt(object,k)))return fn;
+    return{...fn,body:{...fn.body,body:fn.body.body.map(n=>n===result?{...result,argument:{...object,properties:object.properties.filter(p=>['id','level','shiny'].includes(key(p)))}}:n)}};
+  }
+  function ownedMonInputProjection(fn){
+    if(!FN.has(fn?.type)||scopes.observedFunctions.has(fn))return fn;
+    // t:/c: monsters are transient tower/candy battle inputs. The planner
+    // consumes a snapshot; it does not predict those battles or rebuild their
+    // stats. Keep normal owned-mon lookup and all branch/UID expressions.
+    return cloneRewrite(fn,n=>{
+      for(const name of ['Tower','CandyRun'])if(apiCall(n,name,'runMon'))return{type:'InputTemporaryBattleMon',module:name,arguments:n.arguments};
+      return n;
+    });
+  }
   function addApi(path){if(!path.length||PRESENTATION_MODULES.has(path[0])||inputPaths(path)||path[0]==='Game'&&['load','save','setClock'].includes(path[1]))return;const name=path[0];if(!modules.has(name))return;if(wholeData.has(name)){addData(name);return;}if(path.length<2)return;
     let wanted=path.slice(0,2),node=moduleProperty(name,wanted[1]);if(!node){const id=JSON.stringify(wanted);if(!selectedApis.has(id)){selectedApis.set(id,wanted);selectedModules.add(name);addUnit('AbsentRuleApi',wanted.join('.'),{type:'AbsentApi',module:name,field:wanted[1]});}return;}
     if(name==='CONFIG'){wanted=[name];let value=modules.get(name)?.value;for(const part of path.slice(1)){if(part==='?')break;const field=propertyAt(value,part);if(!field)fail('MISSING_CONFIG_FIELD','缺少预测参数：'+path.join('.'));wanted.push(part);node=field;value=field.value;if(value.type!=='ObjectExpression')break;}}
-    const id=JSON.stringify(wanted);if(selectedApis.has(id))return;selectedApis.set(id,wanted);selectedModules.add(name);addUnit('ProtectedRuleApi',wanted.join('.'),node);
+    const id=JSON.stringify(wanted);if(selectedApis.has(id))return;selectedApis.set(id,wanted);selectedModules.add(name);addUnit('ProtectedRuleApi',wanted.join('.'),name==='STORY'&&wanted[1]==='REGIONS'?regionRuleProjection(node):node);
   }
   function addBinding(b,id){if(!b||local.has(b)||needed.has(b))return;needed.add(b);const binding=declarations.get(b)||id;
     if(stateCells.has(b)){entries.push({type:'InputStateCell',binding});return;}
     const alias=aliases.get(b);if(b!==namespace&&alias?.size===1){const path=JSON.parse([...alias][0]);if(path.length){entries.push({type:'RuleModuleAlias',binding,path});return;}}
-    let value=b.definition;
+    let value=speciesProjection.project(functionProjections.get(b.definition)||b.definition);
     if(value?.type==='ObjectExpression'&&propertyAt(value,'Game')?.kind==='get'&&propertyAt(value,'App')?.kind==='get')value={...value,properties:value.properties.filter(p=>selectedModules.has(key(p)))};
     entries.push({type:'ProtectedRuleBinding',kind:b.kind,binding,value:value||null});if(value){walk(value,n=>{selectedNodes.add(n);if(n.type==='Identifier'&&scopes.declarations.has(n))local.add(scopes.declarations.get(n));});pending.push(value);}
   }
@@ -333,6 +550,10 @@ async function apiProjection(ast,scopes){
     if(n.type==='MemberExpression'&&!getterNodes.has(n)&&!(parent?.type==='MemberExpression'&&parent.object===n)&&!(parent?.type==='VariableDeclarator'&&parent.init===n&&paths(n).size)){for(const encoded of paths(n))addApi(JSON.parse(encoded));}
     if(n.type==='Identifier'&&!scopes.isProperty(n,parent,k)){const b=scopes.binding(n);if(b===namespace)return;addBinding(b,n);const alias=aliases.get(b);if(alias?.size===1&&!scopes.declarations.has(n)&&!(parent?.type==='MemberExpression'&&parent.object===n)&&!(parent?.type==='VariableDeclarator'&&parent.init===n)){const path=JSON.parse([...alias][0]);if(path.length>1)addApi(path);}}
   });}
+  for(const [field,project]of [['tryCapture',captureRuleProjection],['setChapter',chapterEntryProjection]]){const fn=apiFunction('Adventure',field);if(fn)functionProjections.set(fn,project(fn));}
+  {const fn=apiFunction('Game','makeMon');if(fn)functionProjections.set(fn,monsterIdentityProjection(fn));}
+  {const fn=apiFunction('Game','getMon');if(fn)functionProjections.set(fn,ownedMonInputProjection(fn));}
+  {const fn=apiFunction('Adventure','ensure');if(!FN.has(fn?.type))fail('MODEL_ABI_CHANGED','页面存档状态入口类型变化：Adventure.ensure');functionProjections.set(fn,{type:'InputSnapshotNormalizer',module:'Adventure',field:'ensure',arity:fn.params.length});}
   for(const [name,fields]of Object.entries(API_ROOTS))for(const field of fields)addApi([name,field]);
   if(stateGetter)addUnit('InputStateAccessor','Game.S',stateGetter);
   for(const [name,field]of [['Game','load'],['Game','save'],['Adventure','setChapter']]){const p=moduleProperty(name,field),value=p?.value?.type==='Identifier'?scopes.binding(p.value)?.definition:p?.value;if(!p||!FN.has(value?.type))fail('MODEL_ABI_CHANGED','页面采集接口类型变化：'+name+'.'+field);entries.push({type:'RequiredPageAbi',path:[name,field],valueType:'function'});}
@@ -341,7 +562,12 @@ async function apiProjection(ast,scopes){
   const adventure=modules.get('Adventure')?.fn;if(!adventure)fail('UNSUPPORTED_LAYOUT','无法定位野遇私有规则');
   const privateFns=directFunctions(adventure),shapeRows=await Promise.all(privateFns.map(async row=>({...row,hash:await digest(JSON.stringify(hookShape(row.node)))})));
   for(let i=0;i<ENCOUNTER_HOOK_SHAPES.length;i++){const row=one(shapeRows.filter(row=>row.hash===ENCOUNTER_HOOK_SHAPES[i]),'野遇私有规则 '+i);addUnit('ProtectedEncounterHook','hook-'+i,row.node);}
-  for(const row of privateFns){let dice=false;walk(row.node,n=>{if(n.type==='CallExpression'&&member(n.callee,'fixedRoll')&&['wild','wildsp','wildcatch'].includes(n.arguments[0]?.value))dice=true;});if(dice)addUnit('ProtectedWildDiceConsumer','wild-dice-'+entries.filter(e=>e.type==='ProtectedWildDiceConsumer').length,row.node);}
+  for(const row of privateFns){let dice=false;walk(row.node,n=>{if(n.type==='CallExpression'&&member(n.callee,'fixedRoll')&&['wild','wildsp','wildcatch'].includes(n.arguments[0]?.value))dice=true;});if(dice){
+    let constructor=null;walk(row.node,n=>{if(n.type!=='VariableDeclaration')return;for(let i=0;i<n.declarations.length;i++){let wild=false;walk(n.declarations[i].init,x=>{if(x.type==='CallExpression'&&member(x.callee,'fixedRoll')&&x.arguments[0]?.value==='wild')wild=true;});if(wild){const call=n.declarations[i+1]?.init;if(call?.type==='CallExpression'&&call.callee.type==='Identifier')constructor=scopes.binding(call.callee)?.definition;}}});
+    if(!constructor)fail('UNSUPPORTED_WILD_MONSTER','闪光结果与个体构造连接变化');
+    functionProjections.set(constructor,wildMonsterProjection(constructor,{scopes,paths,walk,fail}));
+    functionProjections.set(row.node,wildEntryProjection(row.node,{scopes,paths,walk,fail}));addUnit('ProtectedWildDiceConsumer','wild-dice-'+entries.filter(e=>e.type==='ProtectedWildDiceConsumer').length,row.node);
+  }}
   for(let i=0;i<pending.length;i++)analyze(pending[i]);
   // Every selected API is resolved through the same reviewed namespace proxy;
   // only descriptors for reached modules are kept, so new UI exports are inert.
@@ -355,6 +581,7 @@ async function apiProjection(ast,scopes){
     if(node.type==='AssignmentExpression'){if(node.left.type==='Identifier'){const b=scopes.binding(node.left);direct=(b===namespace||needed.has(b))&&!stateCells.has(b);}else if(node.left.type==='MemberExpression'){if([...modules.values()].some(m=>m.assignment===node))return;targets=[node.left];}}
     else if((node.type==='UpdateExpression'||node.type==='UnaryExpression'&&node.operator==='delete')&&node.argument.type==='MemberExpression')targets=[node.argument];
     else if(node.type==='CallExpression'&&node.callee.type==='MemberExpression'){const name=prop(node.callee);if(node.callee.object.type==='Identifier'&&node.callee.object.name==='Object'&&!scopes.binding(node.callee.object)&&['assign','defineProperty','defineProperties','setPrototypeOf'].includes(name))targets=[node.arguments[0]];else if(mutations.has(name))targets=[node.callee.object];}
+    targets=targets.filter(target=>!speciesProjection.ignoreWriteTarget(target));
     const relevant=direct||targets.some(target=>[...paths(target)].some(overlaps)||(needed.has(baseBinding(target))&&!stateCells.has(baseBinding(target))&&!aliases.get(baseBinding(target))?.size));
     if(relevant){const unit=writerUnit(node);if(!seenNodes.has(unit)){addUnit('ProtectedRuleWrite','write-'+initializerCount++,unit);added=true;}}
   });for(let i=0;i<pending.length;i++)analyze(pending[i]);if(!added)break;if(pass===5)fail('UNSUPPORTED_RULE_WRITES','规则初始化依赖无法收敛');}
@@ -371,7 +598,7 @@ export async function buildCompatibilityProof(source,{onCanonical}={}){
   projection=await apiProjection(ast,scopes);
   const normalized=canonicalText(projection.ast,scopes,new WeakMap());
   if(onCanonical)onCanonical(normalized);
-  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v1'},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
+  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v2'},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
 }
 export async function verifyCompatibilitySource(source,baseline,{expectedSourceId}={}){
   try{
