@@ -730,7 +730,7 @@ export function installHost(chrome, plannerPromise, { clock = Date.now, interval
           if (session.controller.active()) {
             session.controller.cancel('已启用自动追踪，原手动目标已停止'); observeRoute(session);
           }
-          Object.assign(session.autoCollect, { enabled: true, status: 'selecting', message: '正在按地区和列表顺序选择目标',
+          Object.assign(session.autoCollect, { enabled: true, status: 'selecting', message: '正在优先选择未入图鉴的稀有目标',
             rounds: 0, owner: session.save ? trainerKey(session.save) : null, current: null,
             nextAttemptAt: 0, resetRoute: false, scanKey: null, excludedContext: null });
           session.autoCollect.excluded.clear();

@@ -53,26 +53,31 @@ export function autoPlanKey({ region, target, plan } = {}) {
     plan?.actualAligned === true]);
 }
 
-/** Select globally; panel search, selected tab and hide filter have no effect. */
+/** Rare families first across all regions, then ordinary targets. */
 export function selectAutoTarget(payload, { rawCursor = payload?.wildN,
   entryCursor = rawCursor, excluded = new Set() } = {}) {
   if (!integer(rawCursor) || !integer(entryCursor)) return null;
+  const rare = [], ordinary = [];
   for (const key of REGION_ORDER) {
     const region = payload?.regionPlans?.find(item => item.key === key);
     for (const target of collectionTargets(region, entryCursor, rawCursor)) {
       // Unknown Dex state is never treated as an absent registration.
       if (target.shinyDexCaught !== false || !Number.isSafeInteger(target.id) || target.id <= 0) continue;
-      const seen = new Set();
-      for (const plan of [target.plan || target.best, ...(target.locations || [])]) {
-        const selection = { region, target, plan }, attempt = autoPlanKey(selection);
-        if (seen.has(attempt)) continue;
-        seen.add(attempt);
-        if (excluded.has(attempt) || !passingRoute(plan, target, entryCursor, rawCursor) ||
-            plan.available !== true || !integer(plan.n) || !integer(plan.gameChIdx)) continue;
-        if (!plan.actualAligned && (!integer(plan.entryFrom) || !integer(plan.entryUntil) ||
-            plan.entryFrom > plan.entryUntil || plan.entryUntil > plan.n)) continue;
-        return { ...selection, key: attempt };
-      }
+      (rareTarget(target) ? rare : ordinary).push({ region, target });
+    }
+  }
+  // Each bucket retains region left-to-right and visible list top-to-bottom.
+  for (const { region, target } of [...rare, ...ordinary]) {
+    const seen = new Set();
+    for (const plan of [target.plan || target.best, ...(target.locations || [])]) {
+      const selection = { region, target, plan }, attempt = autoPlanKey(selection);
+      if (seen.has(attempt)) continue;
+      seen.add(attempt);
+      if (excluded.has(attempt) || !passingRoute(plan, target, entryCursor, rawCursor) ||
+          plan.available !== true || !integer(plan.n) || !integer(plan.gameChIdx)) continue;
+      if (!plan.actualAligned && (!integer(plan.entryFrom) || !integer(plan.entryUntil) ||
+          plan.entryFrom > plan.entryUntil || plan.entryUntil > plan.n)) continue;
+      return { ...selection, key: attempt };
     }
   }
   return null;

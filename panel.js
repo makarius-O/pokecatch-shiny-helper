@@ -241,7 +241,7 @@
     const error = confirming ? '' : state.autoCollectActionError?.message || (value.status === 'error' ? value.message || '自动追踪已暂停。' : '');
     const message = pending ? `正在${pending.enabled ? '开启' : '关闭'}自动追踪…`
       : confirming ? '正在重连，自动追踪状态待确认'
-        : error || value.message || (enabled ? value.targetName ? `正在追踪${value.targetName}，入图鉴后继续下一轮` : '正在选择下一个目标…' : '按地区和列表顺序，抓到后继续下一轮');
+        : error || value.message || (enabled ? value.targetName ? `正在追踪${value.targetName}，入图鉴后继续下一轮` : '正在优先选择未入图鉴的稀有目标…' : '未入图鉴稀有优先，抓到后继续下一轮');
     return { enabled, confirming, error, message, rounds, changing: !!pending,
       disabled: state.connected !== true || state.awaitingState === true || state.busy === true,
       waiting: enabled && ['waiting-link', 'waiting-settings', 'retrying', 'empty'].includes(value.status),
@@ -286,7 +286,7 @@
       return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password && !url.port ? url.href : null;
     } catch { return null; }
   }
-  function pluginUpdateView(value, currentVersion = '1.0.28') {
+  function pluginUpdateView(value, currentVersion = '1.0.29') {
     const update = value || {}, status = ['unconfigured', 'idle', 'checking', 'latest', 'available', 'empty', 'error'].includes(update.status) ? update.status : 'idle';
     const current = String(update.currentVersion || currentVersion), latest = typeof update.latestVersion === 'string' ? update.latestVersion : '';
     const messages = { unconfigured: '尚未配置更新仓库', idle: '等待检查更新', checking: '正在检查更新…', latest: '已是最新正式版',
@@ -355,7 +355,7 @@
     <div class="overview"><div class="status-row"><div class="connection" role="status"></div><div class="background-activity"><div class="background-row"><button type="button" class="background-toggle" data-action="background" aria-pressed="false" title="使用 Chrome 页面调试连接保持活跃；浏览器会显示正在调试提示，点击取消会关闭。">后台保持活跃 · 关</button><details class="background-help"><summary>说明</summary><p>先等显示“已启用”，再最小化。计数延迟或消息重连会暂停跳图，目标和保活会保留；恢复后重新核对窗口。执行结束或失败不关闭保活。手动关闭、刷新、离开页面或实际调试连接断开时才停止。Chrome 的“正在调试”提示中点“取消”也会关闭。电脑休眠时无法运行。</p></details></div><div class="background-status" role="status">最小化会停止跳图</div></div></div><div class="next-shiny"></div><div class="region-tabs" role="group" aria-label="选择地区"></div>
     <div class="compatibility"><button type="button" data-action="check-source">检测逻辑</button><span class="compatibility-note" role="status">等待识别游戏脚本</span></div></div>
     <div class="search"><label for="shiny-species-search">筛选目标</label><input id="shiny-species-search" type="search" placeholder="输入宝可梦名称或编号" autocomplete="off"><label class="dex-filter" title="隐藏闪光图鉴已登记的目标，不影响正在执行的目标。"><input id="shiny-hide-registered" type="checkbox">隐藏已入图鉴</label><span class="result-count"></span></div>
-    <div class="auto-collect"><div class="auto-collect-row"><label class="auto-collect-switch" title="按关都、城都、丰缘、神奥、合众、卡洛斯，再按各区列表顺序选择未入闪光图鉴且捕捉判定通过的目标；捕捉后自动选择下一轮。搜索和筛选不改变自动顺序。"><input id="shiny-auto-collect" type="checkbox" aria-describedby="shiny-auto-collect-status">自动追踪未入图鉴</label><span class="auto-collect-progress"></span></div><div id="shiny-auto-collect-status" class="auto-collect-status" role="status"></div></div>
+    <div class="auto-collect"><div class="auto-collect-row"><label class="auto-collect-switch" title="先从所有地区选择未入闪光图鉴且可捕捉的稀有家族，无可用稀有目标时再选普通目标；同一优先级按地区从左到右、列表从上到下。捕捉后自动选择下一轮，搜索和筛选不改变自动顺序。"><input id="shiny-auto-collect" type="checkbox" aria-describedby="shiny-auto-collect-status">自动追踪未入图鉴</label><span class="auto-collect-progress"></span></div><div id="shiny-auto-collect-status" class="auto-collect-status" role="status"></div></div>
     <div class="target-list"><div class="empty">等待游戏连接…</div></div><footer class="execution"><div class="execution-current" aria-live="polite"></div><details class="execution-history"><summary>执行记录</summary><div class="history-tools"><button class="history-export" type="button" data-action="export-history">导出日志</button><span>仅含执行摘要</span></div><div class="history-export-note" role="status" hidden></div><div class="history-list"></div></details><details class="plugin-updates"><summary>版本与更新</summary><div class="update-content"></div></details></footer></section>`;
   shadow.append(surface);
   let mountObserver = null;
@@ -376,7 +376,7 @@
   let port = null, reconnectTimer = null, actionTimer = null, destroyed = false, requestSequence = 0;
   let exportRequestId = null, exportTimer = null;
   let sourceRequestId = null, sourceTimer = null;
-  let currentVersion = '1.0.28';
+  let currentVersion = '1.0.29';
   try { currentVersion = chrome.runtime.getManifest?.().version || currentVersion; } catch { /* extension reload */ }
   let pluginUpdate = { status: 'idle', currentVersion }, updateContentKey = '';
   const exportUrls = new Map();
