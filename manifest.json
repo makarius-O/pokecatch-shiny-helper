@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "寻闪助手",
-  "version": "1.0.29",
+  "version": "1.0.30",
   "description": "实时闪光预测、捕捉率与地区重进方案，支持自动追踪未入图鉴闪光，通过游戏章节接口到点重进。",
   "minimum_chrome_version": "120",
   "permissions": [

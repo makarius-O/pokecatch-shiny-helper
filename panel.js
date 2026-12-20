@@ -286,7 +286,7 @@
       return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password && !url.port ? url.href : null;
     } catch { return null; }
   }
-  function pluginUpdateView(value, currentVersion = '1.0.29') {
+  function pluginUpdateView(value, currentVersion = '1.0.30') {
     const update = value || {}, status = ['unconfigured', 'idle', 'checking', 'latest', 'available', 'empty', 'error'].includes(update.status) ? update.status : 'idle';
     const current = String(update.currentVersion || currentVersion), latest = typeof update.latestVersion === 'string' ? update.latestVersion : '';
     const messages = { unconfigured: '尚未配置更新仓库', idle: '等待检查更新', checking: '正在检查更新…', latest: '已是最新正式版',
@@ -376,7 +376,7 @@
   let port = null, reconnectTimer = null, actionTimer = null, destroyed = false, requestSequence = 0;
   let exportRequestId = null, exportTimer = null;
   let sourceRequestId = null, sourceTimer = null;
-  let currentVersion = '1.0.29';
+  let currentVersion = '1.0.30';
   try { currentVersion = chrome.runtime.getManifest?.().version || currentVersion; } catch { /* extension reload */ }
   let pluginUpdate = { status: 'idle', currentVersion }, updateContentKey = '';
   const exportUrls = new Map();
