@@ -2,8 +2,8 @@
 import { createGameRuntime } from './official-runtime.mjs';
 import { frac } from './pclab.mjs';
 
-export const SOURCE_HASH = '3e8639af06550ec5b03af6c80d4e9af0a927f6b4a508e0dd8b318085b6e6d713';
-export const SOURCE_BUILD = '921f27e475';
+export const SOURCE_HASH = '8dc73ae94671a9196edd743a577119d1ec94439a861c86145c14a5a45cdbf913';
+export const SOURCE_BUILD = '235ddb64b2';
 let singleton;
 export function getWildModel() {
   if (!singleton) singleton = createWildModel();

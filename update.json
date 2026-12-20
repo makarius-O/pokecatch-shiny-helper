@@ -1,13 +1,13 @@
 {
-  "version": "1.0.30",
-  "tag": "v1.0.30",
-  "zipPath": "releases/pokecatch-shiny-helper-v1.0.30.zip",
-  "zipName": "pokecatch-shiny-helper-v1.0.30.zip",
-  "sha256": "4d9c6745c7ac50abcabb9a98be4779508eba476555fde38bf2484e7d4094e5b4",
-  "releasedAt": "2026-12-20T03:36:12.056Z",
+  "version": "1.0.31",
+  "tag": "v1.0.31",
+  "zipPath": "releases/pokecatch-shiny-helper-v1.0.31.zip",
+  "zipName": "pokecatch-shiny-helper-v1.0.31.zip",
+  "sha256": "9d065eef0d24162f74dc2958f7b780f0b458ce270b608d70d1922eaee81a7fa5",
+  "releasedAt": "2026-12-20T16:53:37.283Z",
   "changelog": [
-    "同步游戏0.6.29当前构建 app.3e8639af06.js，恢复预测与自动追踪。",
-    "修复联盟金币奖励标记被误计入路线规则、导致自动适配失败的问题。",
-    "核验升级为 model-api-v3，继续检查闪光、捕捉、物种、地图与野遇顺序；保留稀有优先连续追踪和章节接口跳转。"
+    "同步游戏0.6.291当前构建 app.8dc73ae946.js，恢复预测与自动追踪。",
+    "核验升级为 model-api-v4，按普通章节执行上下文排除联盟模式和传说闪光挑战逻辑，避免共享函数的无关分支误拦。",
+    "继续核验普通野遇计数、闪光、捕捉率、物种池与地图；保留稀有优先连续追踪和章节接口跳转。"
   ]
 }

@@ -1,7 +1,7 @@
 /** Conservative build compatibility: parse text only; never evaluates downloaded code. */
 import {parse} from './vendor/acorn.mjs';
 import {createSpeciesProjection} from './verifier-species.mjs';
-export const VERIFIER_ALGORITHM='model-api-v3';
+export const VERIFIER_ALGORITHM='model-api-v4';
 const OFFICIAL_HOSTS=['pokecatch-online.app','pokecatch-online.pages.dev','pokecatch-online.netlify.app'];
 const OMIT=new Set(['start','end','loc','range','raw','shorthand']);
 const FN=new Set(['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression']);
@@ -343,10 +343,21 @@ function wildEntryProjection(fn, { scopes, paths, walk, fail }) {
     || node?.type === 'IfStatement' && node.alternate && terminates(node.consequent) && terminates(node.alternate);
   const guardOnly = statement => statement.type === 'IfStatement' && !statement.alternate && terminates(statement.consequent)
     ? { ...statement, consequent: { type: 'BlockStatement', body: [{ type: 'ReturnStatement', argument: null }] } } : statement;
+  const outsideNormalChapter = statement => {
+    if(statement?.type!=='IfStatement'||statement.alternate||!terminates(statement.consequent)||
+        statement.test?.type!=='LogicalExpression'||statement.test.operator!=='&&')return false;
+    const input=[...paths(statement.test.left)].map(encoded=>JSON.parse(encoded));
+    // The isolated forecast context sets zone/league=null; live chapter entry
+    // rejects either active mode. Only their short-circuited prelude guards
+    // are outside this ordinary numbered-wild forecast, not normal chapter
+    // trainer nodes, species, capture rates, or any wild-counter expression.
+    return input.length===1&&input[0].length===4&&input[0][0]==='Game'&&input[0][1]==='S'&&
+      input[0][2]==='adv'&&['zone','league'].includes(input[0][3]);
+  };
   const wildStatements = body.slice(0, statementIndex).map(guardOnly);
   wildStatements.push({ ...body[statementIndex], declarations: body[statementIndex].declarations.slice(0, declarationIndex + 2) });
   const projectedWild = { ...branch, alternate: null, consequent: { ...branch.consequent, body: wildStatements } };
-  let prefix = fn.body.body.slice(0, index).map(guardOnly);
+  let prefix = fn.body.body.slice(0, index).filter(statement=>!outsideNormalChapter(statement)).map(guardOnly);
   // Remove only unused side-effect-free prelude declarations (the battle-edge
   // display value and event output array). Never prune calls/RNG assignments.
   const references = new Set();
@@ -623,7 +634,7 @@ export async function buildCompatibilityProof(source,{onCanonical}={}){
   projection=await apiProjection(ast,scopes);
   const normalized=canonicalText(projection.ast,scopes,new WeakMap());
   if(onCanonical)onCanonical(normalized);
-  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v3'},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
+  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v4'},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
 }
 export async function verifyCompatibilitySource(source,baseline,{expectedSourceId}={}){
   try{
