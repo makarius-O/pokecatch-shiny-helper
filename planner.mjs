@@ -7,7 +7,6 @@ import { effectiveWildN, guard } from './engine/route-context.mjs';
 import './source-support.js';
 
 const REGION_NAMES = { kanto: '关都', johto: '城都', hoenn: '丰缘', sinnoh: '神奥', unova: '合众', kalos: '卡洛斯' };
-const NO_SHINY = new Set([90225]);
 const RARITY_NAMES = { common: '普通', uncommon: '少见', rare: '稀有', legendary: '传说', unique: '唯一', mega: '至尊' };
 const RARE_KEYS = new Set(['rare', 'legendary', 'unique', 'mega']);
 const PRIORITY_EXCLUDED_SPECIES = new Set([63, 64, 65, 92, 93, 94, 129, 130]);
@@ -36,6 +35,8 @@ export function historicalShinyDexIds(save, forms = [], unownIds = []) {
 /** Runs only an isolated official model. No live page, persistence or navigation. */
 export async function createShinyPlanner() {
   const model = await getWildModel();
+  const NO_SHINY = new Set([...model.ns.SPECIALS.ids]
+    .filter(id => model.ns.SPECIALS.noShiny(id)).map(Number));
   const sourceHash = model.sourceHash;
   const sourceId = `app.${sourceHash.slice(0, 10)}.js`;
   let shinyDex = new Set();

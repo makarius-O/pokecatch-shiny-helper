@@ -1,13 +1,13 @@
 {
-  "version": "1.0.32",
-  "tag": "v1.0.32",
-  "zipPath": "releases/pokecatch-shiny-helper-v1.0.32.zip",
-  "zipName": "pokecatch-shiny-helper-v1.0.32.zip",
-  "sha256": "889818d50713d7c243e976e45d1dd547ef8ce92f6649ec0a146afa910af9db00",
-  "releasedAt": "2026-12-22T18:38:03.166Z",
+  "version": "1.0.33",
+  "tag": "v1.0.33",
+  "zipPath": "releases/pokecatch-shiny-helper-v1.0.33.zip",
+  "zipName": "pokecatch-shiny-helper-v1.0.33.zip",
+  "sha256": "078ea218fd867aca761603f2e719eaeedaa1f06311a0530592a04d22b366d78b",
+  "releasedAt": "2026-12-24T19:19:34.944Z",
   "changelog": [
-    "同步游戏0.6.30当前构建 app.fc0cd17bac.js。",
-    "核验升级为 model-api-v5，隔离临时UID查询、团体战战斗数值及普通地图不会执行的通用物品持有条件。",
-    "保留普通野遇计数、闪光、捕捉率、物种池、地图与出现条件核验，继续排除联盟模式和传说闪光挑战分支。"
+    "同步游戏0.6.32当前构建 app.a209244c0e.js，覆盖新增圣诞皮卡丘及禁闪物种数据。",
+    "禁闪名单改为读取模型数据，补充90125中文名；普通遇敌池、闪光概率和捕捉率未变化。",
+    "沿用model-api-v5核验范围，继续排除联盟、传说挑战、临时战斗输入及团体战战斗数值。"
   ]
 }

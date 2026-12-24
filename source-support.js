@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
   var builds = [
-    { id: 'app.fc0cd17bac.js', hash: 'fc0cd17bacfd5ce2acdfc8567bafb323389ce8750d831a68425dcb721218c344', build: 'dcdf308f28' }
+    { id: 'app.a209244c0e.js', hash: 'a209244c0ee7265284ae49e44d7bfd1a301a923fc2432ec23890ff89291ccbf5', build: 'd26d21e3d6' }
   ];
   var approved = new Map();
   function builtIn(id) { return builds.some(function (entry) { return entry.id === id; }); }
