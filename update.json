@@ -1,13 +1,13 @@
 {
-  "version": "1.0.34",
-  "tag": "v1.0.34",
-  "zipPath": "releases/pokecatch-shiny-helper-v1.0.34.zip",
-  "zipName": "pokecatch-shiny-helper-v1.0.34.zip",
-  "sha256": "3bed7e2180b1b5b4b977241953d3a3e5aa99c63c5b5c8ad155f6d032303b7810",
-  "releasedAt": "2026-12-26T05:35:41.010Z",
+  "version": "1.0.35",
+  "tag": "v1.0.35",
+  "zipPath": "releases/pokecatch-shiny-helper-v1.0.35.zip",
+  "zipName": "pokecatch-shiny-helper-v1.0.35.zip",
+  "sha256": "648abe9105bee1e307a06a5a32b477b01a42f13a1774cf62b0962a96524644ff",
+  "releasedAt": "2026-12-26T20:23:51.118Z",
   "changelog": [
-    "同步游戏0.6.332当前构建 app.c66a5bfb29.js，更新隔离预测模型及天气、地区数据。",
-    "修复共享捕捉函数新增传说保底分支导致的核验失败；只排除已确认在普通章节恒为零的保底逻辑。",
-    "核验升级model-api-v6，继续保护普通路闪、捕捉概率与固定骰、物种和路线；不增加权限。"
+    "同步游戏0.6.34当前构建 app.dcec7d513c.js，更新预测模型与核验基线。",
+    "同步三个章节新增的闪光蛋奖励和奖励触发条件；普通出闪及捕捉四骰规则未变。",
+    "沿用model-api-v6核验边界及既有自动追踪功能，不增加权限。"
   ]
 }

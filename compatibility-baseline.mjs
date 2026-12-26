@@ -1,9 +1,9 @@
-// Trusted bundled forecast API baseline: app.c66a5bfb29.js
+// Trusted bundled forecast API baseline: app.dcec7d513c.js
 export const BASELINE=Object.freeze({
   "schemaVersion": 1,
   "algorithm": "model-api-v6",
-  "sourceHash": "c66a5bfb2905558a9461b7262ca97c0689b6693031aa5c8d346c11de140b5734",
-  "canonicalHash": "062762e5fe7f15dc3c982db25761391ffb06df8d3aaac3046df5cae317328af8",
+  "sourceHash": "dcec7d513cc8e3afb8e151cc4789b906e0697693f03aaa607b09e25ece2aa7db",
+  "canonicalHash": "8830fc42f6ff2fd90633f0e2403c15720ff36a71535432966e422abb127d03a7",
   "allowances": {
     "ruleSet": "prediction-api-dependency-closure-v6",
     "normalChapterLoot": {
@@ -12,7 +12,7 @@ export const BASELINE=Object.freeze({
       "steps": 719,
       "lootMaps": 14,
       "ownsRules": 6,
-      "sureRules": 1
+      "sureRules": 4
     }
   },
   "metadata": {
@@ -215,8 +215,8 @@ export const BASELINE=Object.freeze({
       "WEATHER.slot"
     ],
     "initializerCount": 409,
-    "externalBindingCount": 352,
-    "bindingCount": 1607,
+    "externalBindingCount": 358,
+    "bindingCount": 1626,
     "decodedConstantStrings": 41
   }
 });
