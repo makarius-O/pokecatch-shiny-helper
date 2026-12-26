@@ -1,11 +1,11 @@
-// Trusted bundled forecast API baseline: app.a209244c0e.js
+// Trusted bundled forecast API baseline: app.c66a5bfb29.js
 export const BASELINE=Object.freeze({
   "schemaVersion": 1,
-  "algorithm": "model-api-v5",
-  "sourceHash": "a209244c0ee7265284ae49e44d7bfd1a301a923fc2432ec23890ff89291ccbf5",
-  "canonicalHash": "f294bfc8996ca569936474d5fa3cab309b4ce98aecb1200d5bda63492cae9408",
+  "algorithm": "model-api-v6",
+  "sourceHash": "c66a5bfb2905558a9461b7262ca97c0689b6693031aa5c8d346c11de140b5734",
+  "canonicalHash": "062762e5fe7f15dc3c982db25761391ffb06df8d3aaac3046df5cae317328af8",
   "allowances": {
-    "ruleSet": "prediction-api-dependency-closure-v5",
+    "ruleSet": "prediction-api-dependency-closure-v6",
     "normalChapterLoot": {
       "noSureOwns": true,
       "chapters": 102,
@@ -50,6 +50,8 @@ export const BASELINE=Object.freeze({
       "Adventure.tryCapture",
       "CONFIG.BERRY_BADGES",
       "CONFIG.BUFF_BERRIES",
+      "CONFIG.BUFF_MIN",
+      "CONFIG.BUFF_STACK",
       "CONFIG.CAPTURE_BONUS",
       "CONFIG.CAPTURE_MAX",
       "CONFIG.CELLS.need",
@@ -209,11 +211,12 @@ export const BASELINE=Object.freeze({
       "WEATHER.current",
       "WEATHER.encounterMult",
       "WEATHER.forced",
+      "WEATHER.roll",
       "WEATHER.slot"
     ],
     "initializerCount": 409,
-    "externalBindingCount": 346,
-    "bindingCount": 1587,
+    "externalBindingCount": 352,
+    "bindingCount": 1607,
     "decodedConstantStrings": 41
   }
 });

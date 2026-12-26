@@ -1,13 +1,13 @@
 {
-  "version": "1.0.33",
-  "tag": "v1.0.33",
-  "zipPath": "releases/pokecatch-shiny-helper-v1.0.33.zip",
-  "zipName": "pokecatch-shiny-helper-v1.0.33.zip",
-  "sha256": "078ea218fd867aca761603f2e719eaeedaa1f06311a0530592a04d22b366d78b",
-  "releasedAt": "2026-12-24T19:19:34.944Z",
+  "version": "1.0.34",
+  "tag": "v1.0.34",
+  "zipPath": "releases/pokecatch-shiny-helper-v1.0.34.zip",
+  "zipName": "pokecatch-shiny-helper-v1.0.34.zip",
+  "sha256": "3bed7e2180b1b5b4b977241953d3a3e5aa99c63c5b5c8ad155f6d032303b7810",
+  "releasedAt": "2026-12-26T05:35:41.010Z",
   "changelog": [
-    "同步游戏0.6.32当前构建 app.a209244c0e.js，覆盖新增圣诞皮卡丘及禁闪物种数据。",
-    "禁闪名单改为读取模型数据，补充90125中文名；普通遇敌池、闪光概率和捕捉率未变化。",
-    "沿用model-api-v5核验范围，继续排除联盟、传说挑战、临时战斗输入及团体战战斗数值。"
+    "同步游戏0.6.332当前构建 app.c66a5bfb29.js，更新隔离预测模型及天气、地区数据。",
+    "修复共享捕捉函数新增传说保底分支导致的核验失败；只排除已确认在普通章节恒为零的保底逻辑。",
+    "核验升级model-api-v6，继续保护普通路闪、捕捉概率与固定骰、物种和路线；不增加权限。"
   ]
 }

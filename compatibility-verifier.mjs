@@ -2,7 +2,7 @@
 import {parse} from './vendor/acorn.mjs';
 import {createSpeciesProjection} from './verifier-species.mjs';
 import {getWildModel} from './engine/wild-model.mjs';
-export const VERIFIER_ALGORITHM='model-api-v5';
+export const VERIFIER_ALGORITHM='model-api-v6';
 const OFFICIAL_HOSTS=['pokecatch-online.app','pokecatch-online.pages.dev','pokecatch-online.netlify.app'];
 const OMIT=new Set(['start','end','loc','range','raw','shorthand']);
 const FN=new Set(['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression']);
@@ -525,6 +525,36 @@ async function apiProjection(ast,scopes){
       else if(v?.type){const next=cloneRewrite(v,rewrite);if(next!==v)out={...out,[k]:next};}
     }return out;
   }
+  function ordinaryZoneZeroProjection(fn){
+    if(!FN.has(fn?.type)||fn.body?.type!=='BlockStatement'||scopes.observedFunctions.has(fn)||fn.params.length!==1||fn.params[0].type!=='Identifier')return fn;
+    // This is the reviewed ordinary-context boundary of the legend-pity
+    // helper, not a general evaluator or a module-name exclusion.
+    const statements=fn.body.body,zoneStatement=statements[0],guard=statements[1];
+    if(zoneStatement?.type!=='VariableDeclaration'||zoneStatement.kind!=='const'||zoneStatement.declarations.length!==3)return fn;
+    const [config,zone,dex]=zoneStatement.declarations;
+    if([config,zone,dex].some(d=>d.id.type!=='Identifier'||!d.init))return fn;
+    const exactPath=(node,wanted)=>{const found=[...paths(node)];return found.length===1&&found[0]===JSON.stringify(wanted);};
+    const same=(node,id)=>node?.type==='Identifier'&&scopes.binding(node)===scopes.binding(id);
+    const field=moduleProperty('CONFIG','LEGEND_PITY');
+    if(!exactPath(config.init,['CONFIG','LEGEND_PITY'])||field?.kind!=='init'||field.method||!pureData(field.value))return fn;
+    if(zone.init.type!=='MemberExpression'||zone.init.computed||zone.init.property.name!=='zone'||!exactPath(zone.init.object,['Game','S','adv']))return fn;
+    const getter=zone.init.object;
+    if(getter.type==='CallExpression'&&(getter.arguments.length||getter.callee.type!=='Identifier'))return fn;
+    // Only the normal JSON snapshot's monster id is read before the guard.
+    const id=dex.init.property;
+    if(dex.init.type!=='MemberExpression'||!dex.init.computed||!exactPath(dex.init.object,['Game','DEX'])||
+        id?.type!=='MemberExpression'||id.computed||id.property.name!=='id'||!same(id.object,fn.params[0]))return fn;
+    const consequent=guard?.consequent;
+    const zero=consequent?.type==='BlockStatement'&&consequent.body.length===1?consequent.body[0]:consequent;
+    if(guard?.type!=='IfStatement'||guard.alternate||zero?.type!=='ReturnStatement'||zero.argument?.type!=='Literal'||zero.argument.value!==0)return fn;
+    const terms=[];const flatten=n=>{if(n?.type==='LogicalExpression'&&n.operator==='||'){flatten(n.left);flatten(n.right);}else terms.push(n);};flatten(guard.test);
+    const negates=(node,id)=>node?.type==='UnaryExpression'&&node.operator==='!'&&same(node.argument,id);
+    if(!negates(terms[0],config.id)||!negates(terms[1],zone.id))return fn;
+    // In the forecast's zone=null context the first guard returns zero.
+    // Keep the pure snapshot read; omit unused pure reads and the unreachable
+    // challenge calculation, never ordinary capture arithmetic.
+    return{...fn,body:{...fn.body,body:[{...zoneStatement,declarations:[zone]},zero]}};
+  }
   function captureRuleProjection(fn){
     if(!FN.has(fn?.type)||fn.body?.type!=='BlockStatement'||scopes.observedFunctions.has(fn))return fn;
     const body=fn.body.body;let resultBinding=null,successBinding=null,resultStatement=-1,hasDice=false;
@@ -687,6 +717,11 @@ async function apiProjection(ast,scopes){
     if(n.type==='Identifier'&&!scopes.isProperty(n,parent,k)){const b=scopes.binding(n);if(b===namespace)return;addBinding(b,n);const alias=aliases.get(b);if(alias?.size===1&&!scopes.declarations.has(n)&&!(parent?.type==='MemberExpression'&&parent.object===n)&&!(parent?.type==='VariableDeclarator'&&parent.init===n)){const path=JSON.parse([...alias][0]);if(path.length>1)addApi(path);}}
   });}
   for(const [field,project]of [['tryCapture',captureRuleProjection],['setChapter',chapterEntryProjection]]){const fn=apiFunction('Adventure',field);if(fn)functionProjections.set(fn,project(fn));}
+  {const probability=apiFunction('Adventure','catchProb');if(probability)walk(probability,node=>{
+    if(node.type!=='CallExpression'||node.callee.type!=='Identifier'||owner(node)?.owner!==probability)return;
+    const helper=scopes.binding(node.callee)?.definition,projected=ordinaryZoneZeroProjection(helper);
+    if(projected!==helper)functionProjections.set(helper,projected);
+  });}
   {const fn=apiFunction('Game','makeMon');if(fn)functionProjections.set(fn,monsterIdentityProjection(fn));}
   {const fn=apiFunction('Game','getMon');if(fn)functionProjections.set(fn,ownedMonInputProjection(fn));}
   {const fn=apiFunction('Game','activeTeam');if(fn){
@@ -745,7 +780,7 @@ export async function buildCompatibilityProof(source,{onCanonical}={}){
   projection=await apiProjection(ast,scopes);
   const normalized=canonicalText(projection.ast,scopes,new WeakMap());
   if(onCanonical)onCanonical(normalized);
-  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v5',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
+  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v6',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
 }
 export async function verifyCompatibilitySource(source,baseline,{expectedSourceId}={}){
   try{
