@@ -2,8 +2,10 @@
 // encounter/capture planning. Original identifier nodes keep their bindings.
 export function createSpeciesProjection({ ast, scopes, paths, prop, moduleProperty }) {
   const learning = new Set(['learn', 'learnAll']);
+  const presentation = new Set(['genus', 'flavor']);
   const mutations = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin', 'set', 'add', 'delete', 'clear']);
-  const species = new Set(), records = new WeakSet(), declarations = [], loops = [], callbacks = [], experienceCopies = new WeakSet();
+  const species = new Set(), records = new WeakSet(), declarations = [], loops = [], callbacks = [], calls = [], experienceCopies = new WeakSet();
+  const presentationWrites = new WeakSet(), presentationGetters = new WeakSet();
   const rootId = moduleProperty('Game', 'DEX')?.value;
   if (rootId?.type === 'Identifier') species.add(scopes.binding(rootId));
   const field = node => node?.key?.name ?? node?.key?.value;
@@ -34,9 +36,10 @@ export function createSpeciesProjection({ ast, scopes, paths, prop, moduleProper
     return node?.type === 'Identifier' || node?.type === 'Literal'
       || node?.type === 'MemberExpression' && readonlyMember(node.object) && (!node.computed || readonlyMember(node.property));
   }
-  walk(ast, node => {
+  walk(ast, (node, parent) => {
     if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init) declarations.push(node);
     if (node.type === 'ForOfStatement') loops.push(node);
+    if (node.type === 'CallExpression') calls.push(node);
     if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression') callbacks.push(node);
     if (node.type === 'AssignmentExpression' && node.operator === '=' && node.left.type === 'MemberExpression'
       && [...paths(node.left)].some(encoded => JSON.parse(encoded)[0] === 'BASE_EXP')
@@ -44,6 +47,15 @@ export function createSpeciesProjection({ ast, scopes, paths, prop, moduleProper
         || node.right.type === 'MemberExpression' && readonlyMember(node.right)
         && [...paths(node.right)].some(encoded => JSON.parse(encoded)[0] === 'BASE_EXP'))) experienceCopies.add(node.left);
   });
+  function calledFunction(callee) {
+    let fn = callee?.type === 'Identifier' ? scopes.binding(callee)?.definition : null;
+    if (callee?.type === 'MemberExpression') for (const encoded of paths(callee)) {
+      const path = JSON.parse(encoded);
+      if (path.length === 2) fn = moduleProperty(path[0], path[1])?.value || fn;
+    }
+    if (fn?.type === 'Identifier') fn = scopes.binding(fn)?.definition;
+    return ['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(fn?.type) ? fn : null;
+  }
   for (let pass = 0; pass < 12; pass++) {
     let changed = false;
     const mark = id => { const binding = id?.type === 'Identifier' && scopes.binding(id); if (binding && !species.has(binding)) { species.add(binding); changed = true; } };
@@ -55,10 +67,60 @@ export function createSpeciesProjection({ ast, scopes, paths, prop, moduleProper
     for (const call of callbacks) if (containsSpecies(call.callee.object)) {
       for (const callback of call.arguments) if (['FunctionExpression', 'ArrowFunctionExpression'].includes(callback.type)) mark(callback.params[0]);
     }
+    for (const call of calls) {
+      const fn = calledFunction(call.callee);
+      if (fn) call.arguments.forEach((argument, index) => { if (containsSpecies(argument)) mark(fn.params[index]); });
+    }
     if (!changed) break;
   }
+  const same = (a, b) => a?.type === 'Identifier' && b?.type === 'Identifier' && !!scopes.binding(a) && scopes.binding(a) === scopes.binding(b);
+  const nativeObjectCall = (node, name) => node?.type === 'CallExpression' && node.callee.type === 'MemberExpression' && prop(node.callee) === name
+    && node.callee.object.type === 'Identifier' && node.callee.object.name === 'Object' && !scopes.binding(node.callee.object);
+  const property = (node, name) => node?.type === 'ObjectExpression' && node.properties.find(p => p.type === 'Property' && !p.computed && field(p) === name);
+  const enabled = node => node?.type === 'Literal' && node.value === true
+    || node?.type === 'UnaryExpression' && node.operator === '!' && node.argument.type === 'Literal' && node.argument.value === 0;
+  function translationWrite(node) {
+    if (node.type !== 'AssignmentExpression' || node.operator !== '=' || node.left.type !== 'MemberExpression'
+      || !presentation.has(prop(node.left)) || !containsSpecies(node.left.object)) return false;
+    const value = node.right, name = prop(node.left), index = name === 'genus' ? 1 : 2;
+    if (value.type !== 'LogicalExpression' || value.operator !== '||' || value.right.type !== 'MemberExpression'
+      || prop(value.right) !== name || !same(value.right.object, node.left.object)
+      || value.left.type !== 'MemberExpression' || !value.left.computed || value.left.property.type !== 'Literal' || value.left.property.value !== index
+      || value.left.object.type !== 'Identifier') return false;
+    const row = scopes.binding(value.left.object)?.definition;
+    let translated = false;
+    walk(row, n => { if (n.type === 'MemberExpression' && prop(n) === 'pokemon'
+      && [...paths(n)].some(encoded => JSON.parse(encoded)[0] === 'I18N_DATA')) translated = true; });
+    return translated && pure(row);
+  }
+  function inheritedPresentation(loop) {
+    const id = loop.left.type === 'VariableDeclaration' && loop.left.kind === 'const' && loop.left.declarations.length === 1 ? loop.left.declarations[0].id : null;
+    const fields = loop.right;
+    if (id?.type !== 'Identifier' || fields.type !== 'ArrayExpression' || !fields.elements.length
+      || !fields.elements.every(n => n?.type === 'Literal' && presentation.has(n.value))) return false;
+    const body = loop.body.type === 'BlockStatement' && loop.body.body.length === 1 ? loop.body.body[0] : loop.body;
+    const call = body.type === 'ExpressionStatement' && body.expression;
+    if (!nativeObjectCall(call, 'defineProperty') || call.arguments.length !== 3 || !containsSpecies(call.arguments[0]) || !same(call.arguments[1], id)) return false;
+    const descriptor = call.arguments[2], getter = property(descriptor, 'get')?.value, setter = property(descriptor, 'set')?.value;
+    if (descriptor?.type !== 'ObjectExpression' || descriptor.properties.length !== 4
+      || descriptor.properties.some(p => p.type !== 'Property' || p.computed || !['get', 'set', 'enumerable', 'configurable'].includes(field(p)))
+      || getter?.type !== 'FunctionExpression' || getter.params.length || getter.async || getter.generator || getter.body.body.length !== 1
+      || setter?.type !== 'FunctionExpression' || setter.params.length || setter.async || setter.generator || setter.body.body.length
+      || !enabled(property(descriptor, 'enumerable')?.value) || !enabled(property(descriptor, 'configurable')?.value)) return false;
+    const result = getter.body.body[0];
+    if (result.type !== 'ReturnStatement' || result.argument?.type !== 'MemberExpression' || !result.argument.computed
+      || !same(result.argument.property, id) || !containsSpecies(result.argument.object)) return false;
+    presentationGetters.add(loop);
+    presentationWrites.add(call.arguments[0]);
+    return true;
+  }
+  for (const loop of loops) inheritedPresentation(loop);
+  walk(ast, node => {
+    if (translationWrite(node)) presentationWrites.add(node.left);
+  });
   function ignoreWriteTarget(target) {
     if (experienceCopies.has(target)) return true;
+    if (presentationWrites.has(target)) return true;
     for (let node = target; node?.type === 'MemberExpression'; node = node.object) {
       if (learning.has(prop(node)) && containsSpecies(node.object)) return true;
     }
@@ -110,11 +172,13 @@ export function createSpeciesProjection({ ast, scopes, paths, prop, moduleProper
   function projectData(node) {
     if (node?.type !== 'ArrayExpression') return node;
     return { ...node, elements: node.elements.map(record => record?.type === 'ObjectExpression'
-      ? { ...record, properties: record.properties.filter(p => !(p.type === 'Property' && !p.computed && learning.has(field(p)))) } : record) };
+      ? { ...record, properties: record.properties.filter(p => !(p.type === 'Property' && !p.computed && (learning.has(field(p))
+        || presentation.has(field(p)) && p.kind === 'init' && !p.method && p.value.type === 'Literal' && typeof p.value.value === 'string'))) } : record) };
   }
   const cache = new WeakMap();
   function rewrite(node) {
     if (!node?.type) return node;
+    if (presentationGetters.has(node)) return null;
     if (node.type === 'AssignmentExpression' && ignoreWriteTarget(node.left) || node.type === 'UpdateExpression' && ignoreWriteTarget(node.argument)
       || node.type === 'UnaryExpression' && node.operator === 'delete' && ignoreWriteTarget(node.argument)
       || node.type === 'CallExpression' && node.callee.type === 'MemberExpression' && mutations.has(prop(node.callee)) && ignoreWriteTarget(node.callee.object)) return null;
@@ -165,6 +229,15 @@ export function createSpeciesProjection({ ast, scopes, paths, prop, moduleProper
     if (cache.has(node)) return cache.get(node);
     let out = rewrite(node);
     for (let i = 0; out && i < 5; i++) { const next = dropUnused(out); out = next.node; if (!next.changed) break; }
+    // Only reached prediction consumers matter. Changes to unselected Dex UI
+    // formatters must not put presentation fields back into the fingerprint.
+    walk(out, n => {
+      const read = n.type === 'MemberExpression' && presentation.has(prop(n)) && containsSpecies(n.object);
+      const destructure = (n.type === 'VariableDeclarator' && n.id.type === 'ObjectPattern' && containsSpecies(n.init)
+        ? n.id : n.type === 'AssignmentExpression' && n.left.type === 'ObjectPattern' && containsSpecies(n.right) ? n.left : null);
+      if (read || destructure?.properties.some(p => p.type === 'Property' && presentation.has(field(p))))
+        throw Object.assign(new Error('预测规则开始读取已排除的图鉴介绍字段'), { code: 'FIELD_SCOPE_CHANGED' });
+    });
     cache.set(node, out);
     return out;
   }

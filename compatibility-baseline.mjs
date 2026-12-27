@@ -1,11 +1,11 @@
 // Trusted bundled forecast API baseline: app.9cd34683c1.js
 export const BASELINE=Object.freeze({
   "schemaVersion": 1,
-  "algorithm": "model-api-v7",
+  "algorithm": "model-api-v8",
   "sourceHash": "9cd34683c1bceb74f19f53de068e52e0629d502dc4a2f80499b1b9dacac8727b",
-  "canonicalHash": "03c9dc5d5871f57385737380800e8ea1f292fb67e3d2bc65542ce1f6052dc01c",
+  "canonicalHash": "907df7b467bbcfaf1eb30206f291065febd11b41fee535a821569fd35157a414",
   "allowances": {
-    "ruleSet": "prediction-api-dependency-closure-v7",
+    "ruleSet": "prediction-api-dependency-closure-v8",
     "normalChapterLoot": {
       "noSureOwns": true,
       "chapters": 102,
@@ -28,7 +28,6 @@ export const BASELINE=Object.freeze({
       "Game",
       "HABITATS",
       "KALOS",
-      "LEAGUE_TEAMS",
       "LegendZones",
       "MEGA_GEMS",
       "Mega",
@@ -69,8 +68,6 @@ export const BASELINE=Object.freeze({
       "CONFIG.HORDE.REGION",
       "CONFIG.ITEM_EVENT_CHANCE",
       "CONFIG.LEAGUE_DONE_CAP",
-      "CONFIG.LEAGUE_TRAINERS.below",
-      "CONFIG.LEAGUE_TRAINERS.sizes",
       "CONFIG.LEGENDARY_CAPTURE_RATE",
       "CONFIG.MAX_LEVEL",
       "CONFIG.MEGA_CHAPTER",
@@ -196,7 +193,6 @@ export const BASELINE=Object.freeze({
       "STORY.classesOf",
       "STORY.firstChapterOf",
       "STORY.gymTeam",
-      "STORY.leagueOf",
       "STORY.levelAt",
       "STORY.levelCap",
       "STORY.lowTide",
@@ -205,7 +201,6 @@ export const BASELINE=Object.freeze({
       "STORY.regionUnlocked",
       "STORY.routeBand",
       "STORY.staticLevel",
-      "STORY.trainerFor",
       "STORY.trainerTeam",
       "WEATHER.chance",
       "WEATHER.current",
@@ -214,9 +209,9 @@ export const BASELINE=Object.freeze({
       "WEATHER.roll",
       "WEATHER.slot"
     ],
-    "initializerCount": 393,
-    "externalBindingCount": 340,
-    "bindingCount": 1596,
+    "initializerCount": 392,
+    "externalBindingCount": 336,
+    "bindingCount": 1547,
     "decodedConstantStrings": 41
   }
 });

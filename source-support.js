@@ -9,7 +9,7 @@
   function approve(record) {
     if (!record || !/^app\.[a-f0-9]{10}\.js$/.test(record.sourceId) ||
         !/^[a-f0-9]{64}$/.test(record.sourceHash) || record.sourceId !== 'app.' + record.sourceHash.slice(0, 10) + '.js' ||
-        record.baselineHash !== builds[0].hash || record.algorithm !== 'model-api-v7' ||
+        record.baselineHash !== builds[0].hash || record.algorithm !== 'model-api-v8' ||
         !/^[a-f0-9]{64}$/.test(record.canonicalHash)) return false;
     approved.set(record.sourceId, Object.freeze({ id: record.sourceId, hash: record.sourceHash }));
     return true;

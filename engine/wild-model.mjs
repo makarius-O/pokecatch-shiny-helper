@@ -50,7 +50,7 @@ export function createWildModel() {
     return out;
   }
   function pool(node, chapterIdx) {
-    return context(chapterIdx, node, ch => A.__pclpPool(normalizedNode(node, ch), ch)
+    return context(chapterIdx, node, ch => ST.CHAPTERS[ch]?.league ? [] : A.__pclpPool(normalizedNode(node, ch), ch)
       .filter(entry => Number(entry.w) > 0).map(entry => ({ ...entry })));
   }
   function finishForm(id, node, wk) {
@@ -115,6 +115,7 @@ export function createWildModel() {
     const hit = findNode(options), wk = Number(options.wk);
     if (!hit || !Number.isSafeInteger(wk) || wk < 0) return { ok: false, error: !hit ? 'node-not-found' : 'invalid-wk' };
     const { node, ch } = hit;
+    if (ST.CHAPTERS[ch]?.league) return { ok: false, error: 'outside-ordinary-chapter', wk, chapterIdx: ch };
     if (node.megaRaid || (node.roamer && ns.Roaming?.free?.(node.roamer))) return { ok: false, error: 'unpredictable-special-encounter', node, wk };
     const roll = options.seed ? (scope, n, k = 0) => frac(`${options.seed}|${scope}|${n}|${k}`) : G.fixedRoll;
     return context(ch, node, () => {
@@ -204,6 +205,7 @@ export function createWildModel() {
     });
   }
   function makeChapter(ch) {
+    if (ST.CHAPTERS[ch]?.league) return [];
     const previous = clone(G.S);
     try { return A.setChapter(ch) ? clone(G.S.adv.nodes || []) : []; }
     finally { runtime.setSave(previous, modelNow); }

@@ -1,13 +1,13 @@
 {
-  "version": "1.0.36",
-  "tag": "v1.0.36",
-  "zipPath": "releases/pokecatch-shiny-helper-v1.0.36.zip",
-  "zipName": "pokecatch-shiny-helper-v1.0.36.zip",
-  "sha256": "210321cbfb1ba2b34daa75f52e56c685b95ce2e79a25040a677402149578bafc",
-  "releasedAt": "2026-12-27T04:37:46.398Z",
+  "version": "1.0.37",
+  "tag": "v1.0.37",
+  "zipPath": "releases/pokecatch-shiny-helper-v1.0.37.zip",
+  "zipName": "pokecatch-shiny-helper-v1.0.37.zip",
+  "sha256": "da53f90ef95a2c57198358abc59fedfd060e70695ea5f1fc41a20c30273fd634",
+  "releasedAt": "2026-12-27T05:31:11.596Z",
   "changelog": [
-    "修复本次仅时钟校准改动仍导致适配失败的问题，核验升级model-api-v7。",
-    "清除Clock.now内部网络同步、跳时检测、缓存及超时处理的核验依赖；继续核验昼夜、季节、天气及其他预测规则。",
-    "隔离模型明确使用传入时间，同步游戏0.6.342构建app.9cd34683c1.js，不增加权限。"
+    "清除地图提示、图鉴介绍、场景图片与属性配色引起的核验误拦。",
+    "清除形态学习技能、经验糖果经验值/售价及联盟专用造图与阵容依赖。",
+    "核验升级model-api-v8；继续保护普通野遇、闪光、捕捉和实际路线条件，不增加权限。"
   ]
 }

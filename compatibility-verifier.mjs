@@ -1,8 +1,10 @@
 /** Conservative build compatibility: parse text only; never evaluates downloaded code. */
 import {parse} from './vendor/acorn.mjs';
 import {createSpeciesProjection} from './verifier-species.mjs';
+import {createFieldProjection} from './verifier-fields.mjs';
+import {projectOrdinaryChapter} from './verifier-league.mjs';
 import {getWildModel} from './engine/wild-model.mjs';
-export const VERIFIER_ALGORITHM='model-api-v7';
+export const VERIFIER_ALGORITHM='model-api-v8';
 const OFFICIAL_HOSTS=['pokecatch-online.app','pokecatch-online.pages.dev','pokecatch-online.netlify.app'];
 const OMIT=new Set(['start','end','loc','range','raw','shorthand']);
 const FN=new Set(['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression']);
@@ -478,7 +480,7 @@ async function apiProjection(ast,scopes){
   const moduleProperty=(name,field)=>propertyAt(modules.get(name)?.value,field);
   const snapshotRoots=new Set(),stateGetter=moduleProperty('Game','S');if(stateGetter?.kind==='get')walk(stateGetter.value,n=>{if(n.type==='ReturnStatement'&&n.argument?.type==='Identifier'){const b=scopes.binding(n.argument);if(b){stateCells.add(b);snapshotRoots.add(b);}}});
   const setter=moduleProperty('Game','setClock');if(setter)walk(setter.value,n=>{if(n.type==='AssignmentExpression'&&n.left.type==='Identifier'){const b=scopes.binding(n.left);if(b)stateCells.add(b);}});
-  const functionProjections=new Map(),speciesProjection=createSpeciesProjection({ast,scopes,paths,prop,moduleProperty}),lootContext=trustedLootContext();
+  const functionProjections=new Map(),speciesProjection=createSpeciesProjection({ast,scopes,paths,prop,moduleProperty}),fieldProjection=createFieldProjection({ast,scopes,paths,prop,moduleProperty}),lootContext=trustedLootContext();
   function leaguePaymentMetadataProjection(node){
     // lpay is a league trainer's repeat-payment tag, not encounter content.
     // Omit only the reviewed pure tag constructor and its forwarding field;
@@ -504,7 +506,7 @@ async function apiProjection(ast,scopes){
       return route||battle?{...n,properties:n.properties.filter(p=>p!==payment)}:n;
     });
   }
-  function addUnit(type,label,node){const original=node;if(!original||seenNodes.has(original))return;node=leaguePaymentMetadataProjection(speciesProjection.project(functionProjections.get(original)||original));seenNodes.add(original);if(!node||seenNodes.has(node))return;seenNodes.add(node);entries.push({type,label,body:node});walk(node,n=>{selectedNodes.add(n);if(n.type==='Identifier'&&scopes.declarations.has(n))local.add(scopes.declarations.get(n));});pending.push(node);}
+  function addUnit(type,label,node){const original=node;if(!original||seenNodes.has(original))return;node=fieldProjection.project(leaguePaymentMetadataProjection(speciesProjection.project(functionProjections.get(original)||original)));seenNodes.add(original);if(!node||seenNodes.has(node))return;seenNodes.add(node);entries.push({type,label,body:node});walk(node,n=>{selectedNodes.add(n);if(n.type==='Identifier'&&scopes.declarations.has(n))local.add(scopes.declarations.get(n));});pending.push(node);}
   function addData(name){if(selectedData.has(name))return;const m=modules.get(name);if(!m)fail('MISSING_MODEL_MODULE','缺少规则表：'+name);selectedData.add(name);selectedModules.add(name);addUnit('ProtectedRuleData',name,name==='POKEDEX'?speciesProjection.projectData(m.assignment.right):m.assignment.right);}
   function regionRuleProjection(node){
     if(node?.type!=='Property'||node.value?.type!=='ArrayExpression')return node;
@@ -708,7 +710,7 @@ async function apiProjection(ast,scopes){
   function addBinding(b,id){if(!b||local.has(b)||needed.has(b))return;needed.add(b);const binding=declarations.get(b)||id;
     if(stateCells.has(b)){entries.push({type:'InputStateCell',binding});return;}
     const alias=aliases.get(b);if(b!==namespace&&alias?.size===1){const path=JSON.parse([...alias][0]);if(path.length){entries.push({type:'RuleModuleAlias',binding,path});return;}}
-    let value=leaguePaymentMetadataProjection(speciesProjection.project(functionProjections.get(b.definition)||b.definition));
+    let value=fieldProjection.project(leaguePaymentMetadataProjection(speciesProjection.project(functionProjections.get(b.definition)||b.definition)));
     if(value?.type==='ObjectExpression'&&propertyAt(value,'Game')?.kind==='get'&&propertyAt(value,'App')?.kind==='get')value={...value,properties:value.properties.filter(p=>selectedModules.has(key(p)))};
     entries.push({type:'ProtectedRuleBinding',kind:b.kind,binding,value:value||null});if(value){walk(value,n=>{selectedNodes.add(n);if(n.type==='Identifier'&&scopes.declarations.has(n))local.add(scopes.declarations.get(n));});pending.push(value);}
   }
@@ -717,6 +719,7 @@ async function apiProjection(ast,scopes){
     if(n.type==='Identifier'&&!scopes.isProperty(n,parent,k)){const b=scopes.binding(n);if(b===namespace)return;addBinding(b,n);const alias=aliases.get(b);if(alias?.size===1&&!scopes.declarations.has(n)&&!(parent?.type==='MemberExpression'&&parent.object===n)&&!(parent?.type==='VariableDeclarator'&&parent.init===n)){const path=JSON.parse([...alias][0]);if(path.length>1)addApi(path);}}
   });}
   for(const [field,project]of [['tryCapture',captureRuleProjection],['setChapter',chapterEntryProjection]]){const fn=apiFunction('Adventure',field);if(fn)functionProjections.set(fn,project(fn));}
+  {const fn=apiFunction('Adventure','buildChapter');if(fn)functionProjections.set(fn,projectOrdinaryChapter(fn,{scopes,paths}));}
   {const probability=apiFunction('Adventure','catchProb');if(probability)walk(probability,node=>{
     if(node.type!=='CallExpression'||node.callee.type!=='Identifier'||owner(node)?.owner!==probability)return;
     const helper=scopes.binding(node.callee)?.definition,projected=ordinaryZoneZeroProjection(helper);
@@ -771,7 +774,7 @@ async function apiProjection(ast,scopes){
     if(node.type==='AssignmentExpression'){if(node.left.type==='Identifier'){const b=scopes.binding(node.left);direct=(b===namespace||needed.has(b))&&!stateCells.has(b);}else if(node.left.type==='MemberExpression'){if([...modules.values()].some(m=>m.assignment===node))return;targets=[node.left];}}
     else if((node.type==='UpdateExpression'||node.type==='UnaryExpression'&&node.operator==='delete')&&node.argument.type==='MemberExpression')targets=[node.argument];
     else if(node.type==='CallExpression'&&node.callee.type==='MemberExpression'){const name=prop(node.callee);if(node.callee.object.type==='Identifier'&&node.callee.object.name==='Object'&&!scopes.binding(node.callee.object)&&['assign','defineProperty','defineProperties','setPrototypeOf'].includes(name))targets=[node.arguments[0]];else if(mutations.has(name))targets=[node.callee.object];}
-    targets=targets.filter(target=>!speciesProjection.ignoreWriteTarget(target));
+    targets=targets.filter(target=>!speciesProjection.ignoreWriteTarget(target)&&!fieldProjection.ignoreWriteTarget(target));
     const relevant=direct||targets.some(target=>[...paths(target)].some(overlaps)||(needed.has(baseBinding(target))&&!stateCells.has(baseBinding(target))&&!aliases.get(baseBinding(target))?.size));
     if(relevant){const unit=writerUnit(node);if(!seenNodes.has(unit)){addUnit('ProtectedRuleWrite','write-'+initializerCount++,unit);added=true;}}
   });for(let i=0;i<pending.length;i++)analyze(pending[i]);if(!added)break;if(pass===5)fail('UNSUPPORTED_RULE_WRITES','规则初始化依赖无法收敛');}
@@ -788,7 +791,7 @@ export async function buildCompatibilityProof(source,{onCanonical}={}){
   projection=await apiProjection(ast,scopes);
   const normalized=canonicalText(projection.ast,scopes,new WeakMap());
   if(onCanonical)onCanonical(normalized);
-  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v7',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
+  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v8',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
 }
 export async function verifyCompatibilitySource(source,baseline,{expectedSourceId}={}){
   try{
