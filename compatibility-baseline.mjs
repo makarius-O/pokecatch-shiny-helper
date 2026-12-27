@@ -1,11 +1,11 @@
-// Trusted bundled forecast API baseline: app.9cd34683c1.js
+// Trusted bundled forecast API baseline: app.60316f0bbb.js
 export const BASELINE=Object.freeze({
   "schemaVersion": 1,
-  "algorithm": "model-api-v8",
-  "sourceHash": "9cd34683c1bceb74f19f53de068e52e0629d502dc4a2f80499b1b9dacac8727b",
-  "canonicalHash": "907df7b467bbcfaf1eb30206f291065febd11b41fee535a821569fd35157a414",
+  "algorithm": "model-api-v9",
+  "sourceHash": "60316f0bbbfb54a4055c3838bc220d561f2c3987e4f12ed3c17f07c5f5166fc9",
+  "canonicalHash": "fa728506a15263093e09b88803df239f4459c50763c62c649b7eee2ab3e69cff",
   "allowances": {
-    "ruleSet": "prediction-api-dependency-closure-v8",
+    "ruleSet": "prediction-api-dependency-closure-v9",
     "normalChapterLoot": {
       "noSureOwns": true,
       "chapters": 102,
@@ -209,9 +209,9 @@ export const BASELINE=Object.freeze({
       "WEATHER.roll",
       "WEATHER.slot"
     ],
-    "initializerCount": 392,
-    "externalBindingCount": 336,
-    "bindingCount": 1547,
+    "initializerCount": 399,
+    "externalBindingCount": 348,
+    "bindingCount": 1573,
     "decodedConstantStrings": 41
   }
 });

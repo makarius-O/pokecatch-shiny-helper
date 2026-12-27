@@ -4,7 +4,7 @@ import {createSpeciesProjection} from './verifier-species.mjs';
 import {createFieldProjection} from './verifier-fields.mjs';
 import {projectOrdinaryChapter} from './verifier-league.mjs';
 import {getWildModel} from './engine/wild-model.mjs';
-export const VERIFIER_ALGORITHM='model-api-v8';
+export const VERIFIER_ALGORITHM='model-api-v9';
 const OFFICIAL_HOSTS=['pokecatch-online.app','pokecatch-online.pages.dev','pokecatch-online.netlify.app'];
 const OMIT=new Set(['start','end','loc','range','raw','shorthand']);
 const FN=new Set(['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression']);
@@ -460,6 +460,61 @@ function wildMonsterProjection(fn, { scopes, paths, walk, fail }) {
   return {...fn,body:{...fn.body,body:[statements[0],{...statements[1],argument}]}};
 }
 
+/** Recognize the reviewed split read-registry / write-proxy layout by bindings. */
+function reviewedNamespaceLayout(namespace,scopes){
+  const proxy=namespace.definition,key=p=>p?.key?.name??p?.key?.value;
+  const property=(object,name)=>object?.type==='ObjectExpression'?object.properties.find(p=>p.type==='Property'&&!p.computed&&key(p)===name):null;
+  const getter=property(proxy?.arguments?.[1],'get')?.value,first=getter?.body?.body?.[0];
+  // The legacy namespace has inline descriptor access. The split layout has
+  // an own-key predicate followed by a read from its separate plain registry.
+  if(first?.type!=='IfStatement'||first.test?.type!=='CallExpression'||first.test.callee.type!=='Identifier'||first.consequent?.type!=='ReturnStatement'||first.consequent.argument?.type!=='MemberExpression'||!first.consequent.argument.computed)return null;
+  const reject=(stage='registry')=>fail('UNSUPPORTED_NAMESPACE_LAYOUT','模块读写命名空间不符合已审结构：'+stage);
+  const backing=scopes.binding(first.consequent.argument.object),slots=backing?.definition;
+  if(slots?.type!=='ObjectExpression'||!slots.properties.length)reject();
+  const slotNames=[];
+  for(const p of slots.properties){const name=key(p);if(p.type!=='Property'||p.computed||p.method||p.kind!=='init'||typeof name!=='string'||name==='__proto__'||slotNames.includes(name)||p.value?.type!=='UnaryExpression'||p.value.operator!=='void'||!lit(p.value.argument,0))reject();slotNames.push(name);}
+  if(!['Game','Adventure','App','CONFIG','STORY'].every(name=>slotNames.includes(name)))reject();
+  const reference=parse(`(function(){var registry,own=function(a){return Object.prototype.hasOwnProperty.call(registry,a)},setters,setter=function(a,i){if(Object.isFrozen(registry))return void console.warn("Poke'Catch: "+a+" is locked");registry[a]=i,setters[a](i)},seal=function(){Object.isFrozen(registry)||(${JSON.stringify(slotNames)}.forEach(function(a){lock(registry[a])}),Object.freeze(registry))},lock,timers,host,cache;return new Proxy(Object.create(null),{get:function(a,i){if(own(i))return registry[i];if(i==="__seal")return seal;if(Object.prototype.hasOwnProperty.call(timers,i))return timers[i];var r=host[i];return typeof r!="function"?r:(cache.has(r)||cache.set(r,r.bind(host)),cache.get(r))},set:function(a,i,r){return own(i)?setter(i,r):host[i]=r,!0},has:function(a,i){return own(i)||i in host},deleteProperty:function(a,i){return own(i)?setter(i,void 0):delete host[i],!0}})})()`,{ecmaVersion:'latest',sourceType:'script'});
+  const referenceScopes=scopesFor(reference,'',{validate:false}),wrapper=reference.body[0].expression.callee,definitions=new Map(wrapper.body.body[0].declarations.map(d=>[d.id.name,d])),bindings=new Map(),reverse=new Map(),warningLiterals=new WeakSet(),equivalentTypeComparisons=new WeakSet();
+  walk(definitions.get('setter').init,n=>{if(n.type==='CallExpression'&&member(n.callee,'warn')&&n.callee.object.type==='Identifier'&&n.callee.object.name==='console'&&!referenceScopes.binding(n.callee.object))for(const argument of n.arguments)walk(argument,value=>{if(lit(value)&&typeof value.value==='string')warningLiterals.add(value);});});
+  function match(expected,actual,parent=null,at=null){
+    if(expected===null||typeof expected!=='object')return expected===actual;
+    if(Array.isArray(expected))return Array.isArray(actual)&&expected.length===actual.length&&expected.every((n,i)=>match(n,actual[i],parent,at));
+    if(!actual||typeof actual!=='object'||Array.isArray(actual)||expected.type!==actual.type)return false;
+    if(warningLiterals.has(expected))return actual.type==='Literal'&&typeof actual.value==='string';
+    // typeof always returns a string, so these two inequality operators have
+    // identical meaning here. Keep the exact operand/callee structure.
+    if(expected.type==='BinaryExpression'&&expected.operator==='!='&&expected.left?.type==='UnaryExpression'&&expected.left.operator==='typeof'&&lit(expected.right,'function')&&['!=','!=='].includes(actual.operator)){equivalentTypeComparisons.add(actual);actual={...actual,operator:'!='};}
+    if(expected.type==='Identifier'){
+      if(referenceScopes.isProperty(expected,parent,at))return expected.name===actual.name;
+      const from=referenceScopes.binding(expected),to=scopes.binding(actual);
+      if(!from)return !to&&expected.name===actual.name;if(!to)return false;
+      if(bindings.has(from))return bindings.get(from)===to;if(reverse.has(to))return false;
+      bindings.set(from,to);reverse.set(to,from);return true;
+    }
+    const keys=Object.keys(expected).filter(k=>!OMIT.has(k));
+    if(keys.length!==Object.keys(actual).filter(k=>!OMIT.has(k)).length)return false;
+    return keys.every(k=>match(expected[k],actual[k],expected,k));
+  }
+  const role=name=>bindings.get(referenceScopes.binding(definitions.get(name).id));
+  if(!match(wrapper.body.body[1].argument,proxy)||role('registry')!==backing)reject('proxy');
+  if(!match(definitions.get('own').init,role('own')?.definition))reject('own-key');
+  if(!match(definitions.get('setter').init,role('setter')?.definition))reject('setter');
+  if(!match(definitions.get('seal').init,role('seal')?.definition))reject('seal');
+  const functionScope=b=>{let s=b?.scope;while(s&&s.kind!=='function'&&s.kind!=='program')s=s.parent;return s;};
+  if([backing,role('own'),role('setter'),role('seal'),role('setters')].some(b=>!b||functionScope(b)!==functionScope(namespace)))reject('scope');
+  const setters=role('setters'),map=setters.definition,storage=new Set();
+  if(map?.type!=='ObjectExpression'||map.properties.length!==slotNames.length)reject('setter-map');
+  const mapNames=new Set();
+  for(const p of map.properties){const name=key(p),fn=p.value,parameter=fn?.params?.[0],statement=fn?.body?.body?.[0],write=statement?.expression;
+    if(p.type!=='Property'||p.computed||p.kind!=='init'||!slotNames.includes(name)||mapNames.has(name)||fn?.type!=='FunctionExpression'||fn.async||fn.generator||fn.params.length!==1||parameter.type!=='Identifier'||fn.body.body.length!==1||statement.type!=='ExpressionStatement'||write?.type!=='AssignmentExpression'||write.operator!=='='||write.left.type!=='Identifier'||write.right.type!=='Identifier'||scopes.binding(write.right)!==scopes.binding(parameter))reject('setter-map-row');
+    const target=scopes.binding(write.left);if(!target||target.kind!=='var'||target.definition||functionScope(target)!==functionScope(namespace)||storage.has(target))reject('setter-storage');storage.add(target);mapNames.add(name);
+  }
+  const actualWarningLiterals=new WeakSet();
+  walk(role('setter').definition,n=>{if(n.type==='CallExpression'&&member(n.callee,'warn')&&n.callee.object.type==='Identifier'&&n.callee.object.name==='console'&&!scopes.binding(n.callee.object))for(const argument of n.arguments)walk(argument,value=>{if(lit(value)&&typeof value.value==='string')actualWarningLiterals.add(value);});});
+  return{backing,setters,setter:role('setter'),seal:role('seal'),slotNames,actualWarningLiterals,equivalentTypeComparisons};
+}
+
 async function apiProjection(ast,scopes){
   const parents=new WeakMap(),declarations=new Map(),assignments=[],aliasSources=[];walk(ast,(node,parent)=>{if(parent)parents.set(node,parent);if(node.type==='Identifier'&&scopes.declarations.has(node))declarations.set(scopes.declarations.get(node),node);if(node.type==='AssignmentExpression')assignments.push(node);if(node.type==='VariableDeclarator'&&node.init)aliasSources.push([node.id,node.init]);if(node.type==='AssignmentExpression'&&node.operator==='='&&node.left.type==='Identifier')aliasSources.push([node.left,node.right]);});
   const app=one(assignments.filter(n=>member(n.left,'App')&&n.left.object.type==='Identifier'&&n.right.type==='ObjectExpression'),'游戏模块入口'),namespace=scopes.binding(app.left.object);if(!namespace)fail('UNSUPPORTED_LAYOUT','游戏模块入口无法绑定');
@@ -468,7 +523,8 @@ async function apiProjection(ast,scopes){
   const owner=node=>{let s=scopes.nodes.get(node);while(s&&s.kind!=='function')s=s.parent;return s;};
   const unitFor=n=>{const s=owner(n),p=s&&parents.get(s.owner);return s!==namespace.scope&&p?.type==='CallExpression'&&p.callee===s.owner?p:n;};
   const modules=new Map();for(const n of assignments)if(n.left.type==='MemberExpression'&&n.left.object.type==='Identifier'&&scopes.binding(n.left.object)===namespace&&prop(n.left)!=='?'){const unit=unitFor(n);if(owner(unit)!==namespace.scope)continue;const name=prop(n.left);if(modules.has(name))continue;let value=n.right,fn=null;if(value.type==='CallExpression'&&FN.has(value.callee.type)){fn=value.callee;const returns=fn.body.body.filter(s=>s.type==='ReturnStatement');value=returns.at(-1)?.argument||value;}else if(unit!==n)fn=owner(n).owner;modules.set(name,{name,assignment:n,value,fn});}
-  const aliases=new Map([[namespace,new Set(['[]'])]]);
+  const namespaceLayout=reviewedNamespaceLayout(namespace,scopes),aliases=new Map([[namespace,new Set(['[]'])]]);
+  if(namespaceLayout)aliases.set(namespaceLayout.backing,new Set(['[]']));
   const getterNodes=new WeakSet();
   function paths(n,depth=0){if(depth>16)return new Set();if(n?.type==='ChainExpression')return paths(n.expression,depth+1);if(n?.type==='Identifier')return aliases.get(scopes.binding(n))||new Set();if(n?.type==='MemberExpression')return new Set([...paths(n.object,depth+1)].map(p=>JSON.stringify([...JSON.parse(p),prop(n)])));if(n?.type==='LogicalExpression'&&n.right.type==='ObjectExpression'&&!n.right.properties.length)return paths(n.left,depth+1);if(n?.type==='CallExpression'&&n.arguments.length===0&&n.callee.type==='Identifier'){const fn=scopes.binding(n.callee)?.definition;if(FN.has(fn?.type)&&fn.params.length===0){const value=fn.body.type==='BlockStatement'&&fn.body.body.length===1&&fn.body.body[0].type==='ReturnStatement'?fn.body.body[0].argument:fn.body;const result=paths(value,depth+1);if(result.size)walk(fn.body,node=>getterNodes.add(node));return result;}}return new Set();}
   function bindAlias(pattern,base){let changed=false;if(pattern.type==='Identifier'){const b=scopes.binding(pattern);if(b){let out=aliases.get(b);if(!out)aliases.set(b,out=new Set());for(const p of base)if(!out.has(p)){out.add(p);changed=true;}}}else if(pattern.type==='ObjectPattern'){for(const p of pattern.properties)if(p.type==='Property'&&!p.computed)changed=bindAlias(p.value,new Set([...base].map(x=>JSON.stringify([...JSON.parse(x),key(p)]))))||changed;}else if(pattern.type==='AssignmentPattern')changed=bindAlias(pattern.left,base);return changed;}
@@ -624,13 +680,23 @@ async function apiProjection(ast,scopes){
     // mons.find lookup and raid ally fallback, including any unknown branch.
     const uid=scopes.binding(fn.params[0]),branches={'t:':['Tower','runMon'],'c:':['CandyRun','runMon'],'f:':['FriendLend','mon']};
     const sameUid=n=>n?.type==='Identifier'&&uid&&scopes.binding(n)===uid;
-    let body=fn.body,changed=false;
+    let body=fn.body,changed=false,prefixStatement=null,prefixReturn=null,prefixBinding=null;
+    if(body?.type==='BlockStatement'&&body.body.length===2){
+      const statement=body.body[0],declaration=statement?.type==='VariableDeclaration'&&statement.kind==='const'&&statement.declarations.length===1?statement.declarations[0]:null,initial=declaration?.init,test=initial?.test,type=test?.left,index=test?.right;
+      const uidIndex=(node,value)=>node?.type==='MemberExpression'&&node.computed&&!node.optional&&sameUid(node.object)&&lit(node.property,value);
+      if(declaration?.id.type==='Identifier'&&initial?.type==='ConditionalExpression'&&test?.type==='LogicalExpression'&&test.operator==='&&'&&type?.type==='BinaryExpression'&&['==','==='].includes(type.operator)&&type.left?.type==='UnaryExpression'&&type.left.operator==='typeof'&&sameUid(type.left.argument)&&lit(type.right,'string')&&index?.type==='BinaryExpression'&&index.operator==='==='&&uidIndex(index.left,1)&&lit(index.right,':')&&uidIndex(initial.consequent,0)&&lit(initial.alternate,'')&&body.body[1].type==='ReturnStatement'){
+        prefixStatement=statement;prefixReturn=body.body[1];prefixBinding=scopes.binding(declaration.id);body=prefixReturn.argument;
+      }
+    }
     while(body?.type==='ConditionalExpression'){
       const test=body.test,method=test?.callee,coerce=method?.object;
-      if(test?.type!=='CallExpression'||test.arguments.length!==1||method?.type!=='MemberExpression'||method.computed||method.property.name!=='startsWith'||
+      let tag=null;
+      if(prefixBinding&&test?.type==='BinaryExpression'&&test.operator==='==='&&test.left.type==='Identifier'&&scopes.binding(test.left)===prefixBinding&&test.right.type==='Literal'&&typeof test.right.value==='string'&&test.right.value.length===1)tag=test.right.value+':';
+      else if(test?.type!=='CallExpression'||test.arguments.length!==1||method?.type!=='MemberExpression'||method.computed||method.property.name!=='startsWith'||
           coerce?.type!=='CallExpression'||coerce.callee.type!=='Identifier'||coerce.callee.name!=='String'||scopes.binding(coerce.callee)||
           coerce.arguments.length!==1||!sameUid(coerce.arguments[0])||test.arguments[0]?.type!=='Literal')break;
-      const target=branches[test.arguments[0].value],call=body.consequent.type==='ChainExpression'?body.consequent.expression:body.consequent;
+      else tag=test.arguments[0].value;
+      const target=branches[tag],call=body.consequent.type==='ChainExpression'?body.consequent.expression:body.consequent;
       const callees=call?.type==='CallExpression'?[...paths(call.callee)].map(encoded=>JSON.parse(encoded)):[];
       if(!target||callees.length!==1||callees[0].length!==2||callees[0][0]!==target[0]||callees[0][1]!==target[1]||
           call.arguments.length!==1||!sameUid(call.arguments[0]))break;
@@ -642,7 +708,9 @@ async function apiProjection(ast,scopes){
       return targets.length===1&&targets[0].length===2&&targets[0][0]==='Raids'&&targets[0][1]==='allyMon'
         ?{type:'InputRaidAllySnapshot',arguments:n.arguments}:n;
     });
-    return changed||projected!==body?{...fn,body:projected}:fn;
+    if(!changed&&projected===body)return fn;
+    if(prefixStatement){let used=false;walk(projected,n=>{if(n.type==='Identifier'&&scopes.binding(n)===prefixBinding)used=true;});return{...fn,body:{...fn.body,body:[...(used?[prefixStatement]:[]),{...prefixReturn,argument:projected}]}};}
+    return{...fn,body:projected};
   }
   function normalTeamModeRead(node){
     if(node?.type==='ChainExpression')node=node.expression;
@@ -709,8 +777,14 @@ async function apiProjection(ast,scopes){
   }
   function addBinding(b,id){if(!b||local.has(b)||needed.has(b))return;needed.add(b);const binding=declarations.get(b)||id;
     if(stateCells.has(b)){entries.push({type:'InputStateCell',binding});return;}
+    if(b===namespaceLayout?.backing){entries.push({type:'RuleNamespaceAlias',binding,path:[]});return;}
     const alias=aliases.get(b);if(b!==namespace&&alias?.size===1){const path=JSON.parse([...alias][0]);if(path.length){entries.push({type:'RuleModuleAlias',binding,path});return;}}
-    let value=fieldProjection.project(leaguePaymentMetadataProjection(speciesProjection.project(functionProjections.get(b.definition)||b.definition)));
+    let definition=functionProjections.get(b.definition)||b.definition;
+    if(b===namespace&&namespaceLayout)definition=cloneRewrite(definition,n=>namespaceLayout.equivalentTypeComparisons.has(n)?{...n,operator:'!='}:n);
+    if(b===namespaceLayout?.setter)definition=cloneRewrite(definition,n=>namespaceLayout.actualWarningLiterals.has(n)?{...n,value:'[namespace-lock-warning]'}:n);
+    let value=fieldProjection.project(leaguePaymentMetadataProjection(speciesProjection.project(definition)));
+    if(b===namespaceLayout?.setters)value={...value,properties:value.properties.filter(p=>selectedModules.has(key(p)))};
+    if(b===namespaceLayout?.seal)value=cloneRewrite(value,n=>n.type==='ArrayExpression'&&n.elements.length===namespaceLayout.slotNames.length&&n.elements.every((v,i)=>lit(v,namespaceLayout.slotNames[i]))?{...n,elements:n.elements.filter(v=>selectedModules.has(v.value))}:n);
     if(value?.type==='ObjectExpression'&&propertyAt(value,'Game')?.kind==='get'&&propertyAt(value,'App')?.kind==='get')value={...value,properties:value.properties.filter(p=>selectedModules.has(key(p)))};
     entries.push({type:'ProtectedRuleBinding',kind:b.kind,binding,value:value||null});if(value){walk(value,n=>{selectedNodes.add(n);if(n.type==='Identifier'&&scopes.declarations.has(n))local.add(scopes.declarations.get(n));});pending.push(value);}
   }
@@ -791,7 +865,7 @@ export async function buildCompatibilityProof(source,{onCanonical}={}){
   projection=await apiProjection(ast,scopes);
   const normalized=canonicalText(projection.ast,scopes,new WeakMap());
   if(onCanonical)onCanonical(normalized);
-  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v8',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
+  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v9',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
 }
 export async function verifyCompatibilitySource(source,baseline,{expectedSourceId}={}){
   try{

@@ -2,14 +2,14 @@
 (function (root) {
   'use strict';
   var builds = [
-    { id: 'app.9cd34683c1.js', hash: '9cd34683c1bceb74f19f53de068e52e0629d502dc4a2f80499b1b9dacac8727b', build: '89eb0ac82c' }
+    { id: 'app.60316f0bbb.js', hash: '60316f0bbbfb54a4055c3838bc220d561f2c3987e4f12ed3c17f07c5f5166fc9', build: '4683d5b759' }
   ];
   var approved = new Map();
   function builtIn(id) { return builds.some(function (entry) { return entry.id === id; }); }
   function approve(record) {
     if (!record || !/^app\.[a-f0-9]{10}\.js$/.test(record.sourceId) ||
         !/^[a-f0-9]{64}$/.test(record.sourceHash) || record.sourceId !== 'app.' + record.sourceHash.slice(0, 10) + '.js' ||
-        record.baselineHash !== builds[0].hash || record.algorithm !== 'model-api-v8' ||
+        record.baselineHash !== builds[0].hash || record.algorithm !== 'model-api-v9' ||
         !/^[a-f0-9]{64}$/.test(record.canonicalHash)) return false;
     approved.set(record.sourceId, Object.freeze({ id: record.sourceId, hash: record.sourceHash }));
     return true;
