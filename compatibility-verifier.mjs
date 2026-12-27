@@ -2,7 +2,7 @@
 import {parse} from './vendor/acorn.mjs';
 import {createSpeciesProjection} from './verifier-species.mjs';
 import {getWildModel} from './engine/wild-model.mjs';
-export const VERIFIER_ALGORITHM='model-api-v6';
+export const VERIFIER_ALGORITHM='model-api-v7';
 const OFFICIAL_HOSTS=['pokecatch-online.app','pokecatch-online.pages.dev','pokecatch-online.netlify.app'];
 const OMIT=new Set(['start','end','loc','range','raw','shorthand']);
 const FN=new Set(['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression']);
@@ -734,6 +734,14 @@ async function apiProjection(ast,scopes){
   {const property=moduleProperty('MegaChapters','RAIDS'),value=property?.value?.type==='Identifier'?scopes.binding(property.value)?.definition:property?.value;
     if(value)functionProjections.set(value,raidAppearanceProjection(value));}
   {const fn=apiFunction('Adventure','ensure');if(!FN.has(fn?.type))fail('MODEL_ABI_CHANGED','页面存档状态入口类型变化：Adventure.ensure');functionProjections.set(fn,{type:'InputSnapshotNormalizer',module:'Adventure',field:'ensure',arity:fn.params.length});}
+  {
+    // The planner supplies the current time. Keep the callable ABI and every
+    // consumer's time rules, while excluding the page clock's synchronization.
+    const property=moduleProperty('Clock','now'),fn=apiFunction('Clock','now');
+    if(property?.kind!=='init'||!FN.has(fn?.type)||fn.async||fn.generator||fn.params.length!==0)
+      fail('MODEL_ABI_CHANGED','外部时间输入接口类型变化：Clock.now');
+    functionProjections.set(fn,{type:'InputClockAccessor',module:'Clock',field:'now',arity:0});
+  }
   for(const [name,fields]of Object.entries(API_ROOTS))for(const field of fields)addApi([name,field]);
   if(stateGetter)addUnit('InputStateAccessor','Game.S',stateGetter);
   for(const [name,field]of [['Game','load'],['Game','save'],['Adventure','setChapter']]){const p=moduleProperty(name,field),value=p?.value?.type==='Identifier'?scopes.binding(p.value)?.definition:p?.value;if(!p||!FN.has(value?.type))fail('MODEL_ABI_CHANGED','页面采集接口类型变化：'+name+'.'+field);entries.push({type:'RequiredPageAbi',path:[name,field],valueType:'function'});}
@@ -780,7 +788,7 @@ export async function buildCompatibilityProof(source,{onCanonical}={}){
   projection=await apiProjection(ast,scopes);
   const normalized=canonicalText(projection.ast,scopes,new WeakMap());
   if(onCanonical)onCanonical(normalized);
-  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v6',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
+  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v7',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
 }
 export async function verifyCompatibilitySource(source,baseline,{expectedSourceId}={}){
   try{
