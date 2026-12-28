@@ -4,7 +4,7 @@ import {createSpeciesProjection} from './verifier-species.mjs';
 import {createFieldProjection} from './verifier-fields.mjs';
 import {projectOrdinaryChapter} from './verifier-league.mjs';
 import {getWildModel} from './engine/wild-model.mjs';
-export const VERIFIER_ALGORITHM='model-api-v9';
+export const VERIFIER_ALGORITHM='model-api-v10';
 const OFFICIAL_HOSTS=['pokecatch-online.app','pokecatch-online.pages.dev','pokecatch-online.netlify.app'];
 const OMIT=new Set(['start','end','loc','range','raw','shorthand']);
 const FN=new Set(['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression']);
@@ -381,7 +381,42 @@ function wildEntryProjection(fn, { scopes, paths, walk, fail }) {
       input[0].length===5&&input[0][3]==='event'&&['raid','fete'].includes(input[0][4])&&statement.test.left.type==='ChainExpression'&&
       statement.test.left.expression?.type==='MemberExpression'&&statement.test.left.expression.optional===true;
   };
-  const wildStatements = body.slice(0, statementIndex).map(guardOnly);
+  const outsideNullWildMode = statement => {
+    // Positive AND terms stop at zone?.field because the ordinary forecast
+    // fixes adv.zone=null. Only inert input reads may precede that term;
+    // later mode-specific calls, thresholds and output text are unreachable.
+    if(statement?.type!=='IfStatement'||statement.alternate||!terminates(statement.consequent))return false;
+    const terms=[];const flatten=node=>{if(node?.type==='LogicalExpression'&&node.operator==='&&'){flatten(node.left);flatten(node.right);}else terms.push(node);};flatten(statement.test);
+    if(terms.length<2)return false;
+    const exactZone=node=>{const found=[...paths(node)];return found.length===1&&found[0]===JSON.stringify(['Game','S','adv','zone']);};
+    const pureInputRead=node=>{
+      if(node?.type==='Literal')return !node.regex;
+      if(node?.type==='Identifier'){const input=[...paths(node)].map(encoded=>JSON.parse(encoded));return input.length===1&&input[0][0]==='Game'&&input[0][1]==='S'&&input[0][2]==='adv';}
+      if(node?.type==='ChainExpression')return pureInputRead(node.expression);
+      if(node?.type==='MemberExpression'){
+        const base=[...paths(node.object)].map(encoded=>JSON.parse(encoded));
+        const nullMode=base.length===1&&base[0].length===4&&base[0][0]==='Game'&&base[0][1]==='S'&&base[0][2]==='adv'&&['event','zone','league','tower'].includes(base[0][3]);
+        // A bare access through a null mode would throw before the guard.
+        if(nullMode&&!node.optional)return false;
+        return !node.computed&&pureInputRead(node.object);
+      }
+      if(node?.type==='UnaryExpression')return ['!','typeof','+','-','~'].includes(node.operator)&&pureInputRead(node.argument);
+      if(node?.type==='BinaryExpression')return ['===','==','!==','!=','<','>','<=','>='].includes(node.operator)&&pureInputRead(node.left)&&pureInputRead(node.right);
+      return false;
+    };
+    for(const term of terms){
+      if(term?.type==='ChainExpression'){
+        // Walk only the access spine; no computed keys or calls can run
+        // before the optional property on the known-null zone.
+        for(let part=term.expression;part?.type==='MemberExpression'&&!part.computed;part=part.object){
+          if(part.optional&&exactZone(part.object)&&pureInputRead(part.object))return true;
+        }
+      }
+      if(!pureInputRead(term))return false;
+    }
+    return false;
+  };
+  const wildStatements = body.slice(0, statementIndex).filter(statement=>!outsideNullWildMode(statement)).map(guardOnly);
   wildStatements.push({ ...body[statementIndex], declarations: body[statementIndex].declarations.slice(0, declarationIndex + 2) });
   const projectedWild = { ...branch, alternate: null, consequent: { ...branch.consequent, body: wildStatements } };
   let prefix = fn.body.body.slice(0, index).filter(statement=>!outsideNormalChapter(statement)).map(guardOnly);
@@ -688,6 +723,51 @@ async function apiProjection(ast,scopes){
         prefixStatement=statement;prefixReturn=body.body[1];prefixBinding=scopes.binding(declaration.id);body=prefixReturn.argument;
       }
     }
+    // The cached owned lookup remains protected in the normal fallback. Only
+    // a borrowed UID's reviewed sandbox preference is an external snapshot.
+    let fallback=body;while(fallback?.type==='ConditionalExpression')fallback=fallback.alternate;
+    const lookup=fallback?.type==='LogicalExpression'&&fallback.operator==='||'?fallback.left:null;
+    const lookupBinding=lookup?.type==='CallExpression'&&!lookup.optional&&lookup.callee.type==='Identifier'&&
+      lookup.arguments.length===1&&sameUid(lookup.arguments[0])?scopes.binding(lookup.callee):null;
+    const isFalse=node=>lit(node,false)||node?.type==='UnaryExpression'&&node.operator==='!'&&lit(node.argument,1);
+    const same=(node,id)=>node?.type==='Identifier'&&id?.type==='Identifier'&&!!scopes.binding(node)&&scopes.binding(node)===scopes.binding(id);
+    const assigned=(node,id)=>node?.type==='AssignmentExpression'&&node.operator==='='&&same(node.left,id);
+    function sandboxFlag(node){
+      if(node?.type!=='Identifier')return false;
+      const flag=scopes.binding(node),reader=apiFunction('Game','inSandbox'),sandbox=apiFunction('Game','sandbox');
+      if(!flag||flag.kind!=='let'||!isFalse(flag.definition)||!FN.has(reader?.type)||reader.params.length||reader.body?.type!=='Identifier'||
+          scopes.binding(reader.body)!==flag||!FN.has(sandbox?.type)||sandbox.async||sandbox.generator||sandbox.params.length!==2||
+          sandbox.params.some(p=>p.type!=='Identifier')||sandbox.body?.type!=='BlockStatement'||sandbox.body.body.length!==4)return false;
+      const [guard,priorStatement,entry,attempt]=sandbox.body.body,prior=priorStatement?.declarations?.[0],enter=entry?.expression?.expressions;
+      if(guard?.type!=='IfStatement'||guard.alternate||guard.test.type!=='Identifier'||guard.consequent.type!=='ThrowStatement'||
+          priorStatement?.type!=='VariableDeclaration'||priorStatement.kind!=='const'||priorStatement.declarations.length!==1||
+          prior.id.type!=='Identifier'||prior.init?.type!=='Identifier'||!snapshotRoots.has(scopes.binding(prior.init))||
+          entry?.type!=='ExpressionStatement'||entry.expression.type!=='SequenceExpression'||enter.length!==4||
+          !assigned(enter[0],prior.init)||!same(enter[0].right,sandbox.params[0])||!assigned(enter[1],guard.test)||
+          !(lit(enter[1].right,true)||enter[1].right?.type==='UnaryExpression'&&enter[1].right.operator==='!'&&lit(enter[1].right.argument,0))||
+          !assigned(enter[2],node)||enter[2].right?.type!=='BinaryExpression'||enter[2].right.operator!=='!=='||
+          !same(enter[2].right.left,sandbox.params[0])||!same(enter[2].right.right,prior.id)||enter[3]?.left?.type!=='Identifier'||
+          !assigned(enter[3],enter[3].left)||!same(enter[3].right,prior.id)||attempt?.type!=='TryStatement'||attempt.handler)return false;
+      const returns=attempt.block.body,restore=attempt.finalizer?.body,leave=restore?.[0]?.expression?.expressions,reset=leave?.[1]?.right;
+      if(returns.length!==1||returns[0].type!=='ReturnStatement'||returns[0].argument?.type!=='CallExpression'||returns[0].argument.optional||
+          !same(returns[0].argument.callee,sandbox.params[1])||returns[0].argument.arguments.length||restore?.length!==1||
+          restore[0].type!=='ExpressionStatement'||restore[0].expression.type!=='SequenceExpression'||leave?.length!==3||
+          !assigned(leave[0],prior.init)||!same(leave[0].right,prior.id)||!assigned(leave[1],guard.test)||
+          !assigned(reset,node)||!isFalse(reset.right)||!assigned(leave[2],enter[3].left)||!lit(leave[2].right,null))return false;
+      // An unfamiliar writer must keep the whole dispatch protected.
+      const targetsFlag=target=>{
+        if(target?.type==='Identifier')return scopes.binding(target)===flag;
+        if(target?.type==='RestElement')return targetsFlag(target.argument);
+        if(target?.type==='AssignmentPattern')return targetsFlag(target.left);
+        if(target?.type==='ArrayPattern')return target.elements.some(targetsFlag);
+        if(target?.type==='ObjectPattern')return target.properties.some(p=>targetsFlag(p.type==='RestElement'?p.argument:p.value));
+        if(target?.type==='VariableDeclaration')return target.declarations.some(d=>targetsFlag(d.id));
+        return false;
+      };
+      let writes=0,unknown=false;walk(ast,n=>{if(n.type==='AssignmentExpression'&&targetsFlag(n.left)){writes++;if(n!==enter[2]&&n!==reset)unknown=true;}
+        else if(n.type==='UpdateExpression'&&targetsFlag(n.argument)||['ForInStatement','ForOfStatement'].includes(n.type)&&targetsFlag(n.left))unknown=true;});
+      return !unknown&&writes===2;
+    }
     while(body?.type==='ConditionalExpression'){
       const test=body.test,method=test?.callee,coerce=method?.object;
       let tag=null;
@@ -696,7 +776,14 @@ async function apiProjection(ast,scopes){
           coerce?.type!=='CallExpression'||coerce.callee.type!=='Identifier'||coerce.callee.name!=='String'||scopes.binding(coerce.callee)||
           coerce.arguments.length!==1||!sameUid(coerce.arguments[0])||test.arguments[0]?.type!=='Literal')break;
       else tag=test.arguments[0].value;
-      const target=branches[tag],call=body.consequent.type==='ChainExpression'?body.consequent.expression:body.consequent;
+      let consequence=body.consequent;
+      if(tag==='f:'&&lookupBinding&&consequence?.type==='LogicalExpression'&&consequence.operator==='||'){
+        const preference=consequence.left,cached=preference?.right;
+        if(preference?.type==='LogicalExpression'&&preference.operator==='&&'&&sandboxFlag(preference.left)&&
+            cached?.type==='CallExpression'&&!cached.optional&&cached.callee.type==='Identifier'&&scopes.binding(cached.callee)===lookupBinding&&
+            cached.arguments.length===1&&sameUid(cached.arguments[0]))consequence=consequence.right;
+      }
+      const target=branches[tag],call=consequence.type==='ChainExpression'?consequence.expression:consequence;
       const callees=call?.type==='CallExpression'?[...paths(call.callee)].map(encoded=>JSON.parse(encoded)):[];
       if(!target||callees.length!==1||callees[0].length!==2||callees[0][0]!==target[0]||callees[0][1]!==target[1]||
           call.arguments.length!==1||!sameUid(call.arguments[0]))break;
@@ -865,7 +952,7 @@ export async function buildCompatibilityProof(source,{onCanonical}={}){
   projection=await apiProjection(ast,scopes);
   const normalized=canonicalText(projection.ast,scopes,new WeakMap());
   if(onCanonical)onCanonical(normalized);
-  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v9',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
+  return {schemaVersion:1,algorithm:VERIFIER_ALGORITHM,sourceHash:await digest(source),canonicalHash:await digest(normalized),allowances:{ruleSet:'prediction-api-dependency-closure-v10',normalChapterLoot:projection.lootContext},metadata:{protectedModules:projection.moduleNames,protectedApis:projection.apiPaths,initializerCount:projection.initializerCount,externalBindingCount:projection.externalBindingCount,bindingCount:projection.bindingCount,decodedConstantStrings:folded.count}};
 }
 export async function verifyCompatibilitySource(source,baseline,{expectedSourceId}={}){
   try{
