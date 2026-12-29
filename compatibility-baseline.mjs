@@ -1,11 +1,11 @@
-// Trusted bundled forecast API baseline: app.a01ad7ce1a.js
+// Trusted bundled forecast API baseline: app.a1d85fb417.js
 export const BASELINE=Object.freeze({
   "schemaVersion": 1,
-  "algorithm": "model-api-v10",
-  "sourceHash": "a01ad7ce1a7f443b350689f72798802ebdee72b76c618d8e12c45731b1923ee4",
-  "canonicalHash": "fa728506a15263093e09b88803df239f4459c50763c62c649b7eee2ab3e69cff",
+  "algorithm": "model-api-v11",
+  "sourceHash": "a1d85fb417e219a91033558c1585adf8fa86c87c79a43aa329e50549142d033f",
+  "canonicalHash": "c96b2e5947162c35d694ab76f34fc1059616bba40dd9d95bc9bc37533450be7b",
   "allowances": {
-    "ruleSet": "prediction-api-dependency-closure-v10",
+    "ruleSet": "prediction-api-dependency-closure-v11",
     "normalChapterLoot": {
       "noSureOwns": true,
       "chapters": 102,
